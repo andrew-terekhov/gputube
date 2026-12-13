@@ -4,6 +4,19 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.4 - 2026-12-13
+
+### Fixed
+- A video switched to no longer sits on its thumbnail forever. A stream that buffers for 10 s
+  without showing a frame is loaded once more from the same place; if the next one also never
+  starts, the notice says the video server isn't sending it instead of waiting silently.
+- Windows: signing in with Brave works with its beta, dev and nightly builds. The cookie
+  database is looked up in every channel's folder, not only the stable one, and the sign-in
+  opens the build that is installed. The stable build is unchanged.
+- Windows: a failed sign-in now says to close the browser first when it holds the cookie
+  database open (it cannot be read while running), and cookies that cannot be decrypted
+  suggest importing a cookies.txt file.
+
 ## 0.53.3 - 2026-12-12
 
 ### Fixed
