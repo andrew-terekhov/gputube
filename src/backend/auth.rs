@@ -4,7 +4,7 @@
 
 use crate::backend::store::config_dir;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where the login comes from. `resolve` picks the winner: config.toml (hand-edited,
 /// deliberate) over the app's own auth.json. `Browser` keeps the raw yt-dlp spec, so
@@ -25,8 +25,47 @@ pub const BROWSERS: [(&str, &str, &[&str]); 5] = [
     ("Firefox", "firefox", &["firefox", "firefox-bin"]),
     ("Chrome", "chrome", &["google-chrome", "google-chrome-stable", "chrome"]),
     ("Chromium", "chromium", &["chromium", "chromium-browser"]),
-    ("Brave", "brave", &["brave-browser", "brave"]),
+    (
+        "Brave",
+        "brave",
+        &["brave-browser", "brave-browser-beta", "brave-browser-dev", "brave-browser-nightly", "brave"],
+    ),
     ("Edge", "edge", &["microsoft-edge", "microsoft-edge-stable", "msedge"]),
+];
+
+/// Where a Chromium-family browser keeps its profiles, stable channel first: yt-dlp only
+/// knows the stable folder, so the others are found here and passed explicitly
+/// (see `resolved_spec`). Relative to %LOCALAPPDATA% / $XDG_CONFIG_HOME.
+#[cfg(windows)]
+const BROWSER_DATA_DIRS: [(&str, &[&str]); 4] = [
+    ("chrome", &["Google\\Chrome", "Google\\Chrome Beta", "Google\\Chrome Dev", "Google\\Chrome SxS"]),
+    ("chromium", &["Chromium"]),
+    (
+        "brave",
+        &[
+            "BraveSoftware\\Brave-Browser",
+            "BraveSoftware\\Brave-Browser-Beta",
+            "BraveSoftware\\Brave-Browser-Dev",
+            "BraveSoftware\\Brave-Browser-Nightly",
+        ],
+    ),
+    ("edge", &["Microsoft\\Edge", "Microsoft\\Edge Beta", "Microsoft\\Edge Dev", "Microsoft\\Edge SxS"]),
+];
+
+#[cfg(not(windows))]
+const BROWSER_DATA_DIRS: [(&str, &[&str]); 4] = [
+    ("chrome", &["google-chrome", "google-chrome-beta", "google-chrome-unstable"]),
+    ("chromium", &["chromium"]),
+    (
+        "brave",
+        &[
+            "BraveSoftware/Brave-Browser",
+            "BraveSoftware/Brave-Browser-Beta",
+            "BraveSoftware/Brave-Browser-Dev",
+            "BraveSoftware/Brave-Browser-Nightly",
+        ],
+    ),
+    ("edge", &["microsoft-edge", "microsoft-edge-beta", "microsoft-edge-dev"]),
 ];
 
 /// Where Windows installs browsers by default; they are not on PATH.
@@ -35,7 +74,15 @@ const WINDOWS_BROWSER_PATHS: [(&str, &[&str]); 5] = [
     ("firefox", &["Mozilla Firefox\\firefox.exe"]),
     ("chrome", &["Google\\Chrome\\Application\\chrome.exe"]),
     ("chromium", &["Chromium\\Application\\chrome.exe"]),
-    ("brave", &["BraveSoftware\\Brave-Browser\\Application\\brave.exe"]),
+    (
+        "brave",
+        &[
+            "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+            "BraveSoftware\\Brave-Browser-Beta\\Application\\brave.exe",
+            "BraveSoftware\\Brave-Browser-Dev\\Application\\brave.exe",
+            "BraveSoftware\\Brave-Browser-Nightly\\Application\\brave.exe",
+        ],
+    ),
     ("edge", &["Microsoft\\Edge\\Application\\msedge.exe"]),
 ];
 
@@ -74,9 +121,36 @@ impl Auth {
     pub fn cookie_args(&self) -> Vec<String> {
         match self {
             Auth::CookiesFile(p) => vec!["--cookies".into(), p.display().to_string()],
-            Auth::Browser(spec) => vec!["--cookies-from-browser".into(), spec.clone()],
+            Auth::Browser(spec) => vec!["--cookies-from-browser".into(), Self::resolved_spec(spec)],
             Auth::None => vec![],
         }
+    }
+
+    /// The spec to actually hand yt-dlp. A browser's beta/dev/nightly channel keeps its
+    /// cookie database in a folder yt-dlp does not know, so the profile path is passed
+    /// explicitly; the stable channel is where yt-dlp looks already, and a spec that
+    /// names its own profile ("firefox:/path") is used as it is.
+    pub fn resolved_spec(spec: &str) -> String {
+        if spec.contains(':') {
+            return spec.to_string();
+        }
+        let (key, keyring) = match spec.split_once('+') {
+            Some((key, keyring)) => (key, format!("+{keyring}")),
+            None => (spec, String::new()),
+        };
+        let roots = data_roots(key);
+        let Some((i, profile)) = roots
+            .iter()
+            .enumerate()
+            .find_map(|(i, root)| profile_with_cookies(root).map(|p| (i, p)))
+        else {
+            return spec.to_string();
+        };
+        // Index 0 is the stable channel's folder, which yt-dlp reads by default.
+        if i == 0 {
+            return spec.to_string();
+        }
+        format!("{key}{keyring}:{}", profile.display())
     }
 
     pub fn is_none(&self) -> bool {
@@ -189,13 +263,48 @@ impl Auth {
     }
 }
 
+/// The browser's profile folders, stable channel first; empty for browsers yt-dlp finds
+/// on its own (Firefox) and unknown specs.
+fn data_roots(key: &str) -> Vec<PathBuf> {
+    let Some((_, names)) = BROWSER_DATA_DIRS.iter().find(|(k, _)| *k == key) else {
+        return Vec::new();
+    };
+    let base = if cfg!(windows) { dirs::data_local_dir() } else { dirs::config_dir() };
+    let Some(base) = base else { return Vec::new() };
+    names
+        .iter()
+        .map(|d| {
+            let root = base.join(d);
+            if cfg!(windows) { root.join("User Data") } else { root }
+        })
+        .collect()
+}
+
+/// The profile folder yt-dlp should read: `Default` when it holds the cookie database
+/// (Chromium keeps it in `Network/` these days), else the first `Profile N` that does.
+fn profile_with_cookies(root: &Path) -> Option<PathBuf> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n == "Default" || n.starts_with("Profile "))
+        .collect();
+    names.sort_by_key(|n| (n != "Default", n.clone()));
+    names
+        .into_iter()
+        .map(|n| root.join(n))
+        .find(|p| p.join("Network/Cookies").is_file() || p.join("Cookies").is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_configured_browser_opens_the_sign_in() {
-        assert_eq!(Auth::Browser("brave+gnomekeyring".into()).browser_programs(), &["brave-browser", "brave"]);
+        assert_eq!(
+            Auth::Browser("brave+gnomekeyring".into()).browser_programs(),
+            &["brave-browser", "brave-browser-beta", "brave-browser-dev", "brave-browser-nightly", "brave"]
+        );
         assert_eq!(Auth::Browser("firefox".into()).browser_programs(), &["firefox", "firefox-bin"]);
         // A profile by path could be any Firefox-based browser (Zen, LibreWolf): the default opens it.
         assert!(Auth::Browser("firefox:/home/x/.config/zen/profile".into()).browser_programs().is_empty());
@@ -209,5 +318,27 @@ mod tests {
         let brave = Auth::Browser("brave+gnomekeyring".into()).browser_executables();
         assert!(brave.iter().any(|p| p.to_string_lossy().contains("brave")));
         assert!(Auth::Browser("firefox:/tmp/profile".into()).browser_executables().is_empty());
+    }
+
+    #[test]
+    fn the_profile_with_the_cookie_database_is_found_in_a_channel_folder() {
+        let root = std::env::temp_dir().join(format!("gputube-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Profile 1/Network")).unwrap();
+        std::fs::write(root.join("Profile 1/Network/Cookies"), "").unwrap();
+        // A Default without the database is skipped in favour of the profile that has it.
+        assert_eq!(profile_with_cookies(&root), Some(root.join("Profile 1")));
+        std::fs::create_dir_all(root.join("Default/Network")).unwrap();
+        std::fs::write(root.join("Default/Network/Cookies"), "").unwrap();
+        assert_eq!(profile_with_cookies(&root), Some(root.join("Default")));
+        assert_eq!(profile_with_cookies(&root.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_explicit_profile_or_unknown_browser_is_left_alone() {
+        assert_eq!(Auth::resolved_spec("firefox:/home/x/zen/profile"), "firefox:/home/x/zen/profile");
+        assert_eq!(Auth::resolved_spec("firefox"), "firefox");
+        assert_eq!(Auth::resolved_spec("vivaldi"), "vivaldi");
     }
 }

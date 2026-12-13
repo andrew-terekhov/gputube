@@ -1173,6 +1173,22 @@ fn sort_token(page: &Value) -> Option<String> {
         .and_then(|(_, token)| token.clone())
 }
 
+/// What a failed cookie export says to do. A Chromium browser holds its cookie database open,
+/// which Windows refuses to share (yt-dlp: "Could not copy ... cookie database"), and app-bound
+/// encryption can fail to decrypt at all: neither is fixed by trying again as-is.
+fn cookie_error(spec: &str, detail: &str) -> String {
+    let browser = spec.split(['+', ':']).next().unwrap_or(spec);
+    let d = detail.to_lowercase();
+    if ["could not copy", "database is locked", "being used by another process"].iter().any(|p| d.contains(p)) {
+        format!("{browser} is still running: close it, then press Try again (a running browser keeps its cookie database locked on Windows).")
+    } else if ["failed to decrypt", "cannot decrypt", "could not be decrypted"].iter().any(|p| d.contains(p)) {
+        format!("{browser}'s cookies can't be decrypted: export them as a cookies.txt file (a browser extension does it) and import that instead.")
+    } else {
+        let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+        format!("couldn't read {browser}'s cookies: is the browser installed, and has it been opened once?{detail}")
+    }
+}
+
 fn export_browser_cookies(browser: &str) -> Result<(String, String), String> {
     let dir = crate::platform::paths::runtime_dir();
     // Exports can overlap (the Connect check next to a status fetch), so each call gets
@@ -1201,23 +1217,25 @@ fn export_browser_cookies(browser: &str) -> Result<(String, String), String> {
         let locked = ["could not be decrypted", "cannot decrypt", "no key found"].iter().any(|p| report.contains(p));
         let text = std::fs::read_to_string(&file).map_err(|_| {
             let detail = report.lines().rev().filter(|l| !l.contains("file://")).find_map(|l| l.strip_prefix("ERROR: ")).unwrap_or("").trim();
-            format!("couldn't read {spec}'s cookies: is the browser installed, and has it been opened once?{}", if detail.is_empty() { String::new() } else { format!(" ({detail})") })
+            cookie_error(spec, detail)
         });
         let _ = std::fs::remove_file(&file);
         let text = text?;
         Ok((text, locked))
     };
-    let (text, locked) = run(browser)?;
-    if locked && !browser.contains('+') {
-        let spec = format!("{browser}+gnomekeyring");
+    let (text, locked) = run(&Auth::resolved_spec(browser))?;
+    // Chromium keeps its cookie keys in the system keyring; yt-dlp's automatic backend
+    // can miss them and export only the plain cookies. Keyrings are a Linux desktop thing.
+    if locked && cfg!(unix) && !browser.contains(['+', ':']) {
+        let retried = format!("{browser}+gnomekeyring");
         // The retry can fail (no keyring running); the plain cookies may still be enough.
-        match run(&spec) {
-            Ok((text, _)) => Ok((text, spec)),
+        // The profile path stays out of the remembered spec: it is resolved on every run.
+        return match run(&Auth::resolved_spec(&retried)) {
+            Ok((text, _)) => Ok((text, retried)),
             Err(_) => Ok((text, browser.to_string())),
-        }
-    } else {
-        Ok((text, browser.to_string()))
+        };
     }
+    Ok((text, browser.to_string()))
 }
 
 #[cfg(test)]
@@ -1238,6 +1256,17 @@ mod tests {
         assert_eq!(watched_day_at("", monday), "");
         // Across New Year.
         assert_eq!(watched_day_at("Yesterday", (2027, 1, 1)), "Dec 31");
+    }
+
+    #[test]
+    fn a_locked_or_undecryptable_browser_cookie_database_says_what_to_do() {
+        // A running Chromium browser on Windows refuses to share its cookie database.
+        assert!(cookie_error("brave", "Could not copy Brave cookie database: [Errno 13] Permission denied").contains("close it"));
+        // App-bound encryption: yt-dlp's own keyring retry is Linux-only, so offer the file import.
+        assert!(cookie_error("brave+gnomekeyring", "ERROR: Failed to decrypt with DPAPI").contains("cookies.txt"));
+        // Anything else keeps the old wording, with yt-dlp's line when it has one.
+        assert!(cookie_error("firefox", "").contains("has it been opened once"));
+        assert!(cookie_error("firefox", "no profile found").ends_with("(no profile found)"));
     }
 
     #[test]

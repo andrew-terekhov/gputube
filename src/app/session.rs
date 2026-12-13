@@ -328,6 +328,8 @@ impl GpuTube {
         self.account = None;
         let url = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
         self.notice = Some(match platform::desktop::open_url_in(&self.cfg.auth.browser_executables(), url) {
+            // Windows refuses to read a running browser's cookie database (yt-dlp can't copy it).
+            Ok(()) if cfg!(windows) => "Sign in to YouTube in the browser that opened, then close the browser and press Try again.".to_string(),
             Ok(()) => "Sign in to YouTube in the browser that opened, then press Try again.".to_string(),
             Err(e) => format!("Couldn't open the browser: {e}"),
         });
