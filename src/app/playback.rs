@@ -1,5 +1,25 @@
 use super::*;
 
+/// How long mpv may hold still (playing, or buffering before the first frame) before the
+/// stream is dropped and looked up again: YouTube sometimes hands out a stream that delivers.
+const STALL: Duration = Duration::from_secs(10);
+
+/// Loading the current video and mpv is waiting for the network without having shown a frame:
+/// the buffer may even climb, but nothing plays. No other branch in `watch_stall` matches this,
+/// so without it a switched-to video would sit on its thumbnail forever.
+fn buffering_at_start(s: &player::State, url: Option<&str>, loading: bool, waited: Duration) -> bool {
+    loading
+        && waited > STALL
+        && Some(s.path.as_str()) == url
+        && s.paused_for_cache
+        && !s.playing
+        && !s.paused
+        && !s.seeking
+        && !s.ended
+        && !s.idle
+        && s.error.is_none()
+}
+
 impl GpuTube {
     /// Move the video into / out of its own always-on-top window (restarts mpv in place).
     /// Right click → Play in separate window: the video in an mpv window of its own, from where
@@ -236,7 +256,6 @@ impl GpuTube {
     /// kept lookup is dropped and it is loaded once more at the same place, which usually gets
     /// another server; if that one doesn't move either, the notice says so.
     pub(crate) fn watch_stall(&mut self, state: Option<&player::State>, url: Option<&str>, cx: &mut Context<Self>) {
-        const STALL: Duration = Duration::from_secs(10);
         // Ended before the video did: the stream link went stale (a seek hours in opens a new
         // connection, which YouTube refuses with 403) or the server dropped it. Load it again,
         // which looks the links up fresh, from where it stopped.
@@ -271,6 +290,33 @@ impl GpuTube {
         let moving = state.filter(|s| s.playing && !s.paused && !s.ended && !s.idle && !s.seeking && !s.paused_for_cache && Some(s.path.as_str()) == url);
         let (Some(s), Some(video), None, false) = (moving, self.current.clone(), &self.casting, self.loading) else {
             self.stall = None;
+            // Buffering that never reaches the first frame (a switched-to video stuck on its
+            // thumbnail): drop the streams and load it once more, at the same place.
+            if self.casting.is_none() {
+                if let (Some(s), Some(video)) = (
+                    state.filter(|s| buffering_at_start(s, url, self.loading, self.load_started.elapsed())),
+                    self.current.clone(),
+                ) {
+                    match &mut self.stall_retried {
+                        Some((id, told)) if *id == video.id => {
+                            if !*told {
+                                *told = true;
+                                self.notice = Some("Can't play this video — the video server isn't sending it; try again in a moment.".into());
+                                self.player.stop();
+                                cx.notify();
+                            }
+                        }
+                        _ => {
+                            self.stall_retried = Some((video.id.clone(), false));
+                            prefetch::forget(&video.id);
+                            self.link_start = Some(s.position);
+                            self.start(video, false);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+            }
             // If mpv went idle while we were loading (or just after), the streams likely failed
             // (e.g. 403 on cached URLs). Drop the prefetch cache and retry once.
             if let (Some(_), Some(video), None, false) = (
@@ -511,5 +557,30 @@ impl GpuTube {
         } else if self.ticks > 20 {
             self.preloaded = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffering() -> player::State {
+        player::State { path: "stream".into(), paused_for_cache: true, duration: 60., ..Default::default() }
+    }
+
+    #[test]
+    fn a_stream_that_buffers_before_the_first_frame_is_a_stall() {
+        let waited = |s| Duration::from_secs(s);
+        assert!(buffering_at_start(&buffering(), Some("stream"), true, waited(11)));
+        // Too early, another video's state, not loading, paused, seeking, or failed: not this case.
+        assert!(!buffering_at_start(&buffering(), Some("stream"), true, waited(5)));
+        assert!(!buffering_at_start(&buffering(), Some("other"), true, waited(11)));
+        assert!(!buffering_at_start(&buffering(), Some("stream"), false, waited(11)));
+        let paused = player::State { paused: true, ..buffering() };
+        assert!(!buffering_at_start(&paused, Some("stream"), true, waited(11)));
+        let seeking = player::State { seeking: true, ..buffering() };
+        assert!(!buffering_at_start(&seeking, Some("stream"), true, waited(11)));
+        let failed = player::State { error: Some("403".into()), ..buffering() };
+        assert!(!buffering_at_start(&failed, Some("stream"), true, waited(11)));
     }
 }
