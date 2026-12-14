@@ -7,6 +7,9 @@ may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 ## 0.53.5 - 2026-12-14
 
 ### Fixed
+- Signing in works again: the check's last step (the subscriptions feed) now hands the browser's
+  cookies to yt-dlp. It ran without them since 0.47, so yt-dlp always answered "Login details are
+  needed to download this content" and every Connect attempt failed at the last step.
 - Windows: switching videos no longer leaves the previous video's sound playing while the new
   one loads. Playback of the old video is stopped as the switch starts, and mpv is pointed at the
   app's own yt-dlp, so the streams the app looked up ahead of time are reused instead of looking

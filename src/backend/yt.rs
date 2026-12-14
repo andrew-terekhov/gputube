@@ -619,8 +619,22 @@ pub fn feed(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
 
 /// The login-gated path works: one entry from the subscriptions feed. Used by the
 /// Connect panel's check, so it must fail loudly when the cookies are not accepted.
+/// The one yt-dlp run that passes them: `stream` leaves them out on purpose (signed-in
+/// player answers carry no formats), and the feed answers "Login details are needed"
+/// without a login.
 pub fn auth_probe(cfg: &Config) -> Result<(), String> {
-    stream(cfg, &[":ytsubs".to_string()], 1, |_| {}).map(drop)
+    let out = crate::backend::prefetch::ytdlp()
+        .env("PYCRYPTODOME_DISABLE_GMP", "1")
+        .args(["--no-update", "--flat-playlist", "-j", "--no-warnings", "--playlist-end", "1"])
+        .args(cfg.cookie_args())
+        .arg(":ytsubs")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run yt-dlp: {e}"))?;
+    if out.status.success() && !out.stdout.is_empty() {
+        return Ok(());
+    }
+    Err(short_error(&String::from_utf8_lossy(&out.stderr)))
 }
 
 /// YouTube's watch history, newest first, with the day of each entry. Asked of YouTube
