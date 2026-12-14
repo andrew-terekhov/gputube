@@ -4,6 +4,24 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.5 - 2026-12-14
+
+### Fixed
+- Windows: switching videos no longer leaves the previous video's sound playing while the new
+  one loads. Playback of the old video is stopped as the switch starts, and mpv is pointed at the
+  app's own yt-dlp, so the streams the app looked up ahead of time are reused instead of looking
+  every video up again from scratch.
+- Windows: a switch whose load never reaches mpv, or a first start that never begins, is no
+  longer an endless spinner. After 10 s the player is started over once; if that does not help,
+  the notice says the player is stuck instead of loading forever.
+- A player that refuses a video now says so in the notice, instead of only in a console Windows
+  builds do not have.
+- Signed out, the Subscribe / Save / Like buttons under the video stay visible (greyed out)
+  instead of disappearing.
+- Sign-in messages: cookies that are encrypted by App-Bound Encryption (Brave, Edge, Chrome) now
+  point to a cookies.txt import in Settings → Connect → Advanced, or signing in with Firefox.
+  "No YouTube login cookies" now says that signing in at accounts.google.com alone is not enough.
+
 ## 0.53.4 - 2026-12-13
 
 ### Fixed
