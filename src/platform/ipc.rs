@@ -22,38 +22,47 @@ use std::time::Duration;
 #[cfg(not(unix))]
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile},
+    Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PeekNamedPipe, ReadFile, WriteFile},
 };
 
 #[cfg(not(unix))]
 pub struct Stream {
     handle: OwnedHandle,
+    read_timeout: Option<Duration>,
 }
 
 #[cfg(not(unix))]
 impl Stream {
     pub(crate) fn connect(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let name: Vec<u16> = path.as_ref().to_string_lossy().encode_utf16().chain(Some(0)).collect();
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
+        for attempt in 0..60 {
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                // SAFETY: CreateFileW returned an owned handle we now close on drop.
+                return Ok(Self { handle: unsafe { OwnedHandle::from_raw_handle(handle as *mut c_void) }, read_timeout: None });
+            }
+            let err = std::io::Error::last_os_error();
+            // mpv serves one named-pipe client at a time: a state query can hold it.
+            if err.raw_os_error() != Some(231) || attempt == 59 {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        // SAFETY: CreateFileW returned an owned handle we now close on drop.
-        Ok(Self { handle: unsafe { OwnedHandle::from_raw_handle(handle as *mut c_void) } })
+        unreachable!()
     }
 
-    // shortcut: named-pipe reads have no timeout yet, so a stuck mpv can block a state query; use overlapped I/O if that shows up.
-    pub(crate) fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.read_timeout = timeout;
         Ok(())
     }
 }
@@ -61,6 +70,24 @@ impl Stream {
 #[cfg(not(unix))]
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(timeout) = self.read_timeout {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let mut avail = 0u32;
+                // SAFETY: the handle is ours and open; we only ask how much can be read now.
+                let ok = unsafe { PeekNamedPipe(self.handle.as_raw_handle() as HANDLE, null_mut(), 0, null_mut(), &mut avail, null_mut()) };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if avail > 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out reading mpv pipe"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let mut read = 0;
         // SAFETY: the buffer is valid for `read` bytes, the handle is ours and open.
         let ok = unsafe { ReadFile(self.handle.as_raw_handle() as HANDLE, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) };

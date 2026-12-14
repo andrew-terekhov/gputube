@@ -355,7 +355,7 @@ impl Player {
     }
 
     fn connect(&self) -> Result<ipc::Stream, String> {
-        let s = ipc::Stream::connect(&self.socket).map_err(|e| e.to_string())?;
+        let mut s = ipc::Stream::connect(&self.socket).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_millis(300))).ok();
         Ok(s)
     }
