@@ -4,6 +4,15 @@ use super::*;
 /// stream is dropped and looked up again: YouTube sometimes hands out a stream that delivers.
 const STALL: Duration = Duration::from_secs(10);
 
+/// A load that just began (and a fresh mpv, which starts idle) reports idle for a moment: only
+/// after this does an idle state mean the load failed.
+const LOAD_GRACE: Duration = Duration::from_secs(3);
+
+/// Loading the current video while mpv is still playing another one: the load never reached it.
+fn on_another_video(s: &player::State, url: Option<&str>, loading: bool, waited: Duration) -> bool {
+    loading && waited > STALL && !s.idle && !s.ended && url.is_some_and(|u| s.path != u)
+}
+
 /// Loading the current video and mpv is waiting for the network without having shown a frame:
 /// the buffer may even climb, but nothing plays. No other branch in `watch_stall` matches this,
 /// so without it a switched-to video would sit on its thumbnail forever.
@@ -241,11 +250,12 @@ impl GpuTube {
         if !restarts {
             self.player.set_format(&player::format_at(&self.settings, self.quality.as_ref().map(|(_, h)| *h)));
         }
-        if let Err(e) = self.player.play(&options, &self.media_path(&video), start, self.settings.speed, wid, host, paused) {
-            eprintln!("{e}");
-        }
         self.saving = false;
         self.notice = None;
+        // Windows has no console: a player that did not take the video has to say so on screen.
+        if let Err(e) = self.player.play(&options, &self.media_path(&video), start, self.settings.speed, wid, host, paused) {
+            self.notice = Some(format!("Couldn't start the player: {e}"));
+        }
         self.current = Some(video);
         self.loading = true;
         self.load_started = Instant::now();
@@ -320,7 +330,7 @@ impl GpuTube {
             // If mpv went idle while we were loading (or just after), the streams likely failed
             // (e.g. 403 on cached URLs). Drop the prefetch cache and retry once.
             if let (Some(_), Some(video), None, false) = (
-                state.filter(|s| s.idle && !s.ended),
+                state.filter(|s| s.idle && !s.ended && self.load_started.elapsed() > LOAD_GRACE),
                 self.current.clone(),
                 &self.casting,
                 self.loading,
@@ -340,6 +350,30 @@ impl GpuTube {
                     self.notice = Some("Can't play this video — it may have been removed, made private, or its live stream ended.".into());
                     self.player.stop();
                     cx.notify();
+                    return;
+                }
+            }
+            // mpv still playing another video while this one loads: the load never reached it (on
+            // Windows mpv looks its links up itself and can sit on the old file for good). Start
+            // it over — a fresh mpv, since the running one may not be taking commands — once.
+            if let (Some(s), Some(video), None, true) = (state, self.current.clone(), &self.casting, self.loading) {
+                if on_another_video(s, url, self.loading, self.load_started.elapsed()) {
+                    match &mut self.stall_retried {
+                        Some((id, told)) if *id == video.id => {
+                            if !*told {
+                                *told = true;
+                                self.notice = Some("Can't play this video — the player is stuck on the last one; try again.".into());
+                                self.player.stop();
+                                cx.notify();
+                            }
+                        }
+                        _ => {
+                            self.stall_retried = Some((video.id.clone(), false));
+                            self.player.stop();
+                            self.start(video, false);
+                            cx.notify();
+                        }
+                    }
                     return;
                 }
             }
@@ -582,5 +616,18 @@ mod tests {
         assert!(!buffering_at_start(&seeking, Some("stream"), true, waited(11)));
         let failed = player::State { error: Some("403".into()), ..buffering() };
         assert!(!buffering_at_start(&failed, Some("stream"), true, waited(11)));
+    }
+
+    #[test]
+    fn a_load_that_stays_on_the_old_video_is_a_stall() {
+        let waited = |s| Duration::from_secs(s);
+        let old = player::State { path: "old".into(), playing: true, duration: 60., ..Default::default() };
+        assert!(on_another_video(&old, Some("new"), true, waited(11)));
+        // Too early, the right video, not loading, nothing loaded, or ended: not this case.
+        assert!(!on_another_video(&old, Some("new"), true, waited(5)));
+        assert!(!on_another_video(&old, Some("old"), true, waited(11)));
+        assert!(!on_another_video(&old, Some("new"), false, waited(11)));
+        assert!(!on_another_video(&player::State { idle: true, ..Default::default() }, Some("new"), true, waited(11)));
+        assert!(!on_another_video(&player::State { ended: true, ..Default::default() }, Some("new"), true, waited(11)));
     }
 }
