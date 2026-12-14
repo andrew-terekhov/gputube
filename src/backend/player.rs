@@ -63,18 +63,11 @@ pub fn menu_position(action: &str) -> Option<(f64, f64)> {
     Some((n.next()?.ok()?, n.next()?.ok()?))
 }
 
-/// mpv is pointed at this program as its yt-dlp on Unix, where the helper and prefetched answers
-/// live. Windows runs yt-dlp itself: no socket passing, no shim. `tools::mpv()` puts our yt-dlp
-/// first on the child's `PATH`, so no script option is needed there.
+/// mpv is pointed at this program as its yt-dlp, so it answers from the lookups the app made ahead
+/// of time instead of running yt-dlp itself. Unix goes through the helper and prefetched answers;
+/// Windows serves its kept files and runs yt-dlp for the rest (see `backend::prefetch`).
 fn ytdl_hook_arg() -> Option<String> {
-    #[cfg(windows)]
-    {
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        process::own_exe().map(|exe| format!("--script-opts-append=ytdl_hook-ytdl_path={}", exe.display()))
-    }
+    process::own_exe().map(|exe| format!("--script-opts-append=ytdl_hook-ytdl_path={}", exe.display()))
 }
 
 pub struct Player {
@@ -214,6 +207,9 @@ impl Player {
             self.bound = false;
             return Ok(());
         }
+        // A replaced file stops playing only once the new one opens, and looking the new links up
+        // can take a while: stop the old one now so its sound doesn't play over the wait.
+        let _ = self.command(json!(["stop"]));
         self.command(json!(["set_property", "start", start.to_string()]))?;
         // mpv keeps "subtitles off" across files, so a CC click would silently hide the
         // captions of every later video: each new video starts with them on again.

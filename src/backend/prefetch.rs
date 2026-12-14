@@ -1,8 +1,9 @@
 //! Finding a video's streams sooner: kept answers, a faster lookup, and a yt-dlp that stays running.
 //!
 //! mpv finds a video's streams by running yt-dlp, which takes seconds. mpv is pointed at this
-//! program as its yt-dlp (`ytdl_hook-ytdl_path`, with `ENV` set), and the app runs its own yt-dlp
-//! calls through it too (`ytdlp`). What it does with a request:
+//! program as its yt-dlp (`ytdl_hook-ytdl_path`, with `ENV` set), and on Unix the app runs its own
+//! yt-dlp calls through it too (`ytdlp`). Windows has no helper: the shim answers from kept files
+//! and runs yt-dlp for the rest. What it does with a request:
 //!
 //! 1. A single-video request it has an answer for (kept from a lookup the app made ahead of time,
 //!    for a row the pointer rests on or the next video) is answered from the file. mpv's usual
@@ -82,8 +83,9 @@ fn socket_path() -> PathBuf {
 
 /// What to give a program that should run yt-dlp through this one (mpv, `ytdlp`).
 pub fn environment() -> Vec<(&'static str, String)> {
+    // Windows has no helper socket: the shim answers from the kept files and runs yt-dlp itself.
     #[cfg(windows)]
-    let mut env = Vec::new();
+    let mut env = vec![(ENV, "1".into())];
     #[cfg(unix)]
     let mut env = vec![(ENV, "1".into()), (SOCK_ENV, socket_path().display().to_string())];
     if yt::timing_on() && std::env::var_os(yt::TIMING_TO).is_none() {
@@ -461,10 +463,24 @@ pub fn run_shim() -> ! {
     done(code)
 }
 
-/// Windows never points mpv at this program as yt-dlp, but keep the switch safe if it is set.
+/// mpv's yt-dlp on Windows: a kept answer when the app looked this video up already, else yt-dlp
+/// itself. The helper and the quick lookup are Unix-only (they pass file descriptors around).
 #[cfg(windows)]
 pub fn run_shim() -> ! {
+    use std::io::Write as _;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let json = request(&args).map(|(id, format)| file(&id, &format)).filter(|p| fresh(p)).and_then(|p| std::fs::read(p).ok());
+    if let Some(json) = json {
+        if args.iter().any(|a| a == "--mark-watched") {
+            // The ping a fresh run would have sent; nobody waits for it (nor for its output).
+            let mut cmd = tools::ytdlp();
+            cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            platform::process::own_group(&mut cmd);
+            let _ = cmd.spawn();
+        }
+        let ok = std::io::stdout().write_all(&for_mpv(json)).is_ok();
+        std::process::exit(if ok { 0 } else { 1 })
+    }
     let code = tools::ytdlp()
         .args(args)
         .status()
