@@ -246,7 +246,7 @@ impl GpuTube {
                                         .when(can_next, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.nav_go(true, cx))),
                                 )
                             })
-                            .when(self.account_buttons(), |d| d.children(self.account_buttons_els(cx)))
+                            .when(self.account_buttons_shown(), |d| d.children(self.account_buttons_els(cx)))
                             .when(self.settings.download_button, |d| {
                                 let saved = self.library.iter().find(|s| s.video.id == video.id).map(|s| s.path.clone());
                                 let (tip_text, enabled) = match self.downloads.get(&video.id) {

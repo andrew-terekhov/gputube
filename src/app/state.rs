@@ -264,7 +264,7 @@ pub(crate) fn session_hint(error: String) -> String {
     if error.contains("cookies database") {
         "Couldn't find that browser's profile: is it installed, and has it been opened once?".into()
     } else if error.contains("no YouTube login cookies") {
-        "That browser isn't signed in to YouTube. Sign in there, then try again (Chromium-based browsers also need an unlocked keyring).".into()
+        "That browser has no YouTube login cookies: open youtube.com in it while signed in, then try again (signing in only at accounts.google.com is not enough; Chromium browsers also need an unlocked keyring).".into()
     } else if error.contains("no longer valid") {
         // yt-dlp's wording when YouTube rotated the cookies it was given.
         crate::backend::account::SIGNED_OUT.into()

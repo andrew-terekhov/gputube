@@ -1182,7 +1182,7 @@ fn cookie_error(spec: &str, detail: &str) -> String {
     if ["could not copy", "database is locked", "being used by another process"].iter().any(|p| d.contains(p)) {
         format!("{browser} is still running: close it, then press Try again (a running browser keeps its cookie database locked on Windows).")
     } else if ["failed to decrypt", "cannot decrypt", "could not be decrypted"].iter().any(|p| d.contains(p)) {
-        format!("{browser}'s cookies can't be decrypted: export them as a cookies.txt file (a browser extension does it) and import that instead.")
+        format!("{browser}'s cookies can't be decrypted (App-Bound Encryption): export them with a cookies.txt browser extension and import the file in Settings → Connect → Advanced, or sign in with Firefox.")
     } else {
         let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
         format!("couldn't read {browser}'s cookies: is the browser installed, and has it been opened once?{detail}")

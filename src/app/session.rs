@@ -94,8 +94,13 @@ impl GpuTube {
     }
 
     pub(crate) fn account_buttons(&self) -> bool {
+        self.cfg.has_auth() && self.account_buttons_shown()
+    }
+
+    /// Some account button is switched on: shown signed out too, greyed (there is no state).
+    pub(crate) fn account_buttons_shown(&self) -> bool {
         let st = &self.settings;
-        self.cfg.has_auth() && (st.subscribe_button || st.save_button || st.watch_later_button || st.like_button || st.dislike_button)
+        st.subscribe_button || st.save_button || st.watch_later_button || st.like_button || st.dislike_button
     }
 
     /// Some of the playing video's info (views, date, subscribers) is switched on and available.
