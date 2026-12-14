@@ -4,6 +4,14 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.6 - 2026-12-15
+
+### Fixed
+- Windows: playback works again. mpv's control pipe allows one client at a time, and the
+  state poll could hold it (with no read timeout), so play/load commands failed with
+  "All pipe instances are busy" and the video never started or switched. Commands now wait
+  for the pipe, and a stuck read times out so the pipe is released.
+
 ## 0.53.5 - 2026-12-14
 
 ### Fixed
