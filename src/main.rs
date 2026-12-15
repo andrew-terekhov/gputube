@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! GPUTube: a lightweight, configurable YouTube desktop client (GPUI, embedded mpv, yt-dlp).
 
 mod app;

@@ -145,11 +145,15 @@ static POPUP_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 #[cfg(windows)]
 unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const WM_NCHITTEST: u32 = 0x0084;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_MOVE: usize = 0xF010;
     const HTCLIENT: isize = 1;
     if msg == WM_ERASEBKGND {
         1
     } else if msg == WM_NCHITTEST {
         HTCLIENT as LRESULT
+    } else if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MOVE {
+        0
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
