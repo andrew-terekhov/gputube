@@ -753,13 +753,11 @@ impl GpuTube {
                 canvas(|_, _, _| {}, move |b, _, window, _| {
                     let s = window.scale_factor();
                     let px = |v: gpui::Pixels| (f32::from(v) * s).round();
-                    embed.borrow_mut().place(
-                        px(b.origin.x) as i32,
-                        px(b.origin.y) as i32,
-                        px(b.size.width) as u32,
-                        px(b.size.height) as u32,
-                        s,
-                    );
+                    let x = px(b.origin.x) as i32;
+                    let y = px(b.origin.y) as i32;
+                    let r = px(b.origin.x + b.size.width) as i32;
+                    let bot = px(b.origin.y + b.size.height) as i32;
+                    embed.borrow_mut().place(x, y, (r - x).max(0) as u32, (bot - y).max(0) as u32, s);
                 })
                 .absolute()
                 .top_0()
