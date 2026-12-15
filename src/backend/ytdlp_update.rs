@@ -32,7 +32,10 @@ fn update_once(bundled: &Path, dir: &Path, name: &str) -> std::io::Result<()> {
     if !fresh {
         // Stamped first: offline, it tries again tomorrow, not on every start.
         std::fs::write(&stamp, "")?;
-        Command::new(&copy).arg("-U").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+        let mut cmd = Command::new(&copy);
+        cmd.arg("-U").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::platform::process::no_window(&mut cmd);
+        cmd.status()?;
     }
     Ok(())
 }

@@ -58,3 +58,15 @@ pub(crate) fn own_stderr_path() -> String {
     // No /proc/fd/2; timed lookups append here instead of to the console.
     crate::backend::store::cache_dir().join("timing-child.log").display().to_string()
 }
+
+/// Don't pop up a console window for a console-subsystem child (Windows GUI app).
+pub(crate) fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}

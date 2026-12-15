@@ -10,39 +10,29 @@ fn spawn(mut child: std::process::Child) {
 /// Open `url` in the default browser.
 #[cfg(unix)]
 pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
-    let child = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    spawn(child);
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::platform::process::no_window(&mut cmd);
+    spawn(cmd.spawn()?);
     Ok(())
 }
 
 #[cfg(not(unix))]
 pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
-    let child = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(format!("\"{url}\""))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    spawn(child);
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "start", ""]).arg(format!("\"{url}\"")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::platform::process::no_window(&mut cmd);
+    spawn(cmd.spawn()?);
     Ok(())
 }
 
 /// Open `url` with the first executable that starts, else in the default browser.
 pub(crate) fn open_url_in(programs: &[std::path::PathBuf], url: &str) -> std::io::Result<()> {
     for program in programs {
-        if let Ok(child) = Command::new(program)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut cmd = Command::new(program);
+        cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::platform::process::no_window(&mut cmd);
+        if let Ok(child) = cmd.spawn() {
             spawn(child);
             return Ok(());
         }

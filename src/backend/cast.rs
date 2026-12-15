@@ -81,13 +81,10 @@ pub fn split_command(text: &str) -> Vec<String> {
 /// (the `error` of a JSON answer, else the first line it printed), else the exit status.
 pub fn run(args: &[String], timeout: Duration) -> Result<(), String> {
     let (program, rest) = args.split_first().ok_or("the command is empty")?;
-    let mut child = Command::new(program)
-        .args(rest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
+    let mut cmd = Command::new(program);
+    cmd.args(rest).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::platform::process::no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {

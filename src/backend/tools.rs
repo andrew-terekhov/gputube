@@ -137,6 +137,7 @@ fn command(name: &str) -> Command {
     if let Some(path) = child_path() {
         cmd.env("PATH", path);
     }
+    crate::platform::process::no_window(&mut cmd);
     cmd
 }
 

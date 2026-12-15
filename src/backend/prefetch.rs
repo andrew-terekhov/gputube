@@ -104,6 +104,7 @@ pub fn ytdlp() -> Command {
         Some(exe) => {
             let mut cmd = Command::new(exe);
             cmd.envs(environment());
+            platform::process::no_window(&mut cmd);
             cmd
         }
         None => tools::ytdlp(),
@@ -258,6 +259,7 @@ pub fn start_helper() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        platform::process::no_window(&mut cmd);
         // The helper ends with the thread that started it (PR_SET_PDEATHSIG's rule), hence the wait
         // below: this thread lives as long as the app.
         platform::process::die_with_parent(&mut cmd);
