@@ -144,8 +144,12 @@ static POPUP_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 
 #[cfg(windows)]
 unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    const WM_NCHITTEST: u32 = 0x0084;
+    const HTCLIENT: isize = 1;
     if msg == WM_ERASEBKGND {
         1
+    } else if msg == WM_NCHITTEST {
+        HTCLIENT as LRESULT
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -289,7 +293,7 @@ impl Win32Video {
             // mpv creates its --wid child disabled, so it gets no mouse input (hover, clicks).
             // It may also recreate it on a video output change, hence the handle check.
             let child = GetWindow(self.hwnd(), GW_CHILD) as usize;
-            if child != 0 && child != self.mpv_child {
+            if child != 0 {
                 EnableWindow(child as HWND, 1);
                 self.mpv_child = child;
             }
@@ -302,7 +306,7 @@ impl Win32Video {
             unsafe {
                 // place() gives client coords; the owned popup needs screen coords.
                 let _ = ClientToScreen(self.parent as HWND, &mut pt);
-                SetWindowPos(self.hwnd(), std::ptr::null_mut(), pt.x, pt.y, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(self.hwnd(), std::ptr::null_mut(), pt.x, pt.y, w as i32, h as i32, SWP_NOACTIVATE);
             }
             POPUP_X.store(x, std::sync::atomic::Ordering::Relaxed);
             POPUP_Y.store(y, std::sync::atomic::Ordering::Relaxed);
@@ -326,7 +330,7 @@ impl Win32Video {
         self.shown = show;
         unsafe {
             if show {
-                // Showing without touching z-order: ownership keeps it above the app, no higher.
+                // Keep it above the owner's DirectComposition surface (no NOZORDER: ownership alone wasn't enough).
                 SetWindowPos(
                     self.hwnd(),
                     std::ptr::null_mut(),
@@ -334,7 +338,7 @@ impl Win32Video {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             } else {
                 ShowWindow(self.hwnd(), SW_HIDE);
