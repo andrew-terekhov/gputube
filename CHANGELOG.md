@@ -4,6 +4,14 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.12 - 2026-12-15
+
+### Fixed
+- Windows: block video popup drag/move by enforcing the desired screen rect on
+  `WM_WINDOWPOSCHANGING` (touchpad/right-drag no longer moves the video square).
+- Windows: size the embedded video rect from rounded edges (avoids 1px gaps showing the
+  thumbnail behind on scaled displays).
+
 ## 0.53.11 - 2026-12-15
 
 ### Fixed
