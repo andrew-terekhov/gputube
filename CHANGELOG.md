@@ -4,6 +4,12 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.13 - 2026-12-15
+
+### Fixed
+- Windows: subclass mpv's child HWND and force its window pos to the popup rect, blocking
+  touchpad/mouse drag gestures that moved the video square inside the popup.
+
 ## 0.53.12 - 2026-12-15
 
 ### Fixed
