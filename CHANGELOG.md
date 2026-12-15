@@ -4,6 +4,12 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## 0.53.11 - 2026-12-15
+
+### Fixed
+- Windows: keep the mpv popup and its child snapped to the video rect (prevents the video
+  square drifting/cropping if moved).
+
 ## 0.53.10 - 2026-12-15
 
 ### Fixed
