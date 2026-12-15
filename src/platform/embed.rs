@@ -14,14 +14,14 @@ use x11rb::rust_connection::RustConnection;
 
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND},
         Gdi::ClientToScreen,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, RegisterClassExW, SetWindowPos,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowRect, RegisterClassExW, SetWindowPos,
         ShowWindow, GW_CHILD, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -146,6 +146,7 @@ static POPUP_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new
 unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_MOVING: u32 = 0x0216;
     const SC_MOVE: usize = 0xF010;
     const HTCLIENT: isize = 1;
     if msg == WM_ERASEBKGND {
@@ -154,6 +155,12 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         HTCLIENT as LRESULT
     } else if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MOVE {
         0
+    } else if msg == WM_MOVING {
+        // Keep the popup where place() put it.
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        unsafe { *(lparam as *mut RECT) = r };
+        1
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -304,13 +311,18 @@ impl Win32Video {
         }
         let collapsed = w < 40 || h < 40;
         // Size and position first, so the window is never shown at its 16x9 stub.
-        if !collapsed && self.rect != (x, y, w, h) {
+        if !collapsed {
             self.rect = (x, y, w, h);
             let mut pt = POINT { x, y };
             unsafe {
                 // place() gives client coords; the owned popup needs screen coords.
                 let _ = ClientToScreen(self.parent as HWND, &mut pt);
                 SetWindowPos(self.hwnd(), std::ptr::null_mut(), pt.x, pt.y, w as i32, h as i32, SWP_NOACTIVATE);
+                // Keep mpv's child filling the popup; it can drift/move otherwise.
+                let child = GetWindow(self.hwnd(), GW_CHILD);
+                if !child.is_null() {
+                    SetWindowPos(child, std::ptr::null_mut(), 0, 0, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
             }
             POPUP_X.store(x, std::sync::atomic::Ordering::Relaxed);
             POPUP_Y.store(y, std::sync::atomic::Ordering::Relaxed);
