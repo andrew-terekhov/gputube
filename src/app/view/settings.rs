@@ -417,7 +417,8 @@ impl GpuTube {
                 div()
                     .w(px(560.))
                     .max_w(relative(0.9))
-                    .p_8()
+                    .when(self.compact, |d| d.p_5())
+                    .when(!self.compact, |d| d.p_8())
                     .rounded_xl()
                     .bg(themed(PANEL))
                     .border_1()
@@ -430,7 +431,7 @@ impl GpuTube {
                         "Connect your YouTube account to see your subscriptions, playlists and history. The app never asks for a password: it uses your browser's own YouTube session.",
                     ))
                     .child(
-                        div().pt_2().flex().gap_2().child(self.cta("welcome-connect", "Connect YouTube", true).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        div().pt_2().flex().flex_wrap().gap_2().child(self.cta("welcome-connect", "Connect YouTube", true).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
                             this.welcome_connect(cx);
                         })).child(
                             self.cta("welcome-skip", "Continue without account", false).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {

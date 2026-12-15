@@ -1,6 +1,62 @@
 use super::*;
 
 impl GpuTube {
+    /// Compact layout for a window narrower than 600 px, lower than 500 px or taller than wide
+    /// (a phone, either way round). Called
+    /// every frame. A handler that shows a column clears its collapse flag: with both clear,
+    /// the page that was hidden is the one asked for.
+    pub(crate) fn update_compact(&mut self, window: &Window) {
+        let size = window.viewport_size();
+        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let compact = w < 600. || h < 500. || h > w * 1.2;
+        (self.compact_w, self.compact_h) = (w, h);
+        // A phone turned on its side while a video plays on the player page goes fullscreen, and
+        // back upright leaves it again, as YouTube's app does.
+        let landscape = w > h;
+        if self.landscape.is_some_and(|was| was != landscape) && (compact || self.auto_fullscreen) {
+            let playing = self.state.is_some() && self.casting.is_none() && !self.pip;
+            if landscape && compact && self.compact_watch && playing && !self.fullscreen {
+                self.player.set_fullscreen(true);
+                self.auto_fullscreen = true;
+            } else if !landscape && self.auto_fullscreen {
+                self.player.set_fullscreen(false);
+                self.auto_fullscreen = false;
+            }
+        }
+        if !self.fullscreen && !landscape {
+            self.auto_fullscreen = false;
+        }
+        self.landscape = Some(landscape);
+        if compact != self.compact {
+            self.compact = compact;
+            self.player.set_touch(compact);
+            if compact {
+                self.compact_page(false);
+            } else {
+                self.left_collapsed = false;
+                self.right_collapsed = false;
+                self.sync_embed();
+            }
+        } else if compact && self.left_collapsed == self.right_collapsed {
+            self.compact_page(!self.compact_watch);
+        } else if compact {
+            self.compact_watch = self.left_collapsed;
+        }
+    }
+
+    /// Compact layout held upright: the video across the width, the rest under it.
+    pub(crate) fn compact_tall(&self) -> bool {
+        self.compact && self.compact_h >= self.compact_w
+    }
+
+    /// Compact layout: show the player page (`watch`) or the list.
+    pub(crate) fn compact_page(&mut self, watch: bool) {
+        self.compact_watch = watch;
+        self.left_collapsed = watch;
+        self.right_collapsed = !watch;
+        self.sync_embed();
+    }
+
     /// At most one column is hidden: hiding one brings the other back.
     pub(crate) fn toggle_left_collapsed(&mut self, cx: &mut Context<Self>) {
         self.left_collapsed = !self.left_collapsed;

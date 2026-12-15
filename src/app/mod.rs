@@ -186,6 +186,18 @@ pub(crate) struct GpuTube {
     pub(crate) left_collapsed: bool,
     /// The right column (player and lower pane) is hidden; the left one takes the window.
     pub(crate) right_collapsed: bool,
+    /// Compact (phone) layout: a narrow or portrait window shows one page at a time, the list or
+    /// the player (one of the collapse flags above set), with the tabs at the bottom.
+    pub(crate) compact: bool,
+    /// In compact layout: the player page is shown (else the list).
+    pub(crate) compact_watch: bool,
+    /// The window's width, for compact sizes that follow it (cards, the 16:9 video).
+    pub(crate) compact_w: f32,
+    pub(crate) compact_h: f32,
+    /// The window was wider than tall at the last frame (None before the first one).
+    pub(crate) landscape: Option<bool>,
+    /// Fullscreen was entered by turning the screen on the player page: turning it back leaves it.
+    pub(crate) auto_fullscreen: bool,
     /// Right-click menu on a subscription: the channel, where it was opened and when (it closes by itself).
     pub(crate) channel_menu: Option<(Group, gpui::Point<Pixels>, Instant)>,
     /// Right-click menu of a video in any list: the video, where it opened, and whether mpv's
@@ -351,6 +363,13 @@ impl GpuTube {
         let volume = settings.volume;
         LIGHT.store(settings.light_theme, std::sync::atomic::Ordering::Relaxed);
         crate::platform::embed::set_window(window);
+        // Called as the window changes size, before it draws at the new one.
+        cx.observe_window_bounds(window, |this: &mut Self, _, _| {
+            if let Some(embed) = &this.embed {
+                embed.borrow_mut().resized();
+            }
+        })
+        .detach();
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
         // A close from the window manager asks the same question as our close button.
@@ -459,6 +478,12 @@ impl GpuTube {
             player_full: false,
             left_collapsed: false,
             right_collapsed: false,
+            compact: false,
+            compact_watch: false,
+            compact_w: 0.,
+            compact_h: 0.,
+            landscape: None,
+            auto_fullscreen: false,
             channel_menu: None,
             video_menu: None,
             playlist_menu: None,
@@ -625,15 +650,18 @@ impl GpuTube {
             }
             (Some(n), _) => self.notice_seen = Some((n.clone(), now)),
         }
-        if !self.menu_hovered && self.channel_menu.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(2)) {
+        // Menus close by themselves once the pointer has left them; not on a phone (compact), where
+        // there is no pointer over them: a tap outside closes them.
+        let may_close = !self.menu_hovered && !self.compact;
+        if may_close && self.channel_menu.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(2)) {
             self.channel_menu = None;
             self.confirm_unsub = None;
             cx.notify();
         }
-        if !self.menu_hovered && self.video_menu.as_ref().is_some_and(|m| m.3.elapsed() > Duration::from_secs(2)) {
+        if may_close && self.video_menu.as_ref().is_some_and(|m| m.3.elapsed() > Duration::from_secs(2)) {
             self.close_video_menu(cx);
         }
-        if !self.menu_hovered && self.playlist_menu.as_ref().is_some_and(|m| m.2.elapsed() > Duration::from_secs(2)) {
+        if may_close && self.playlist_menu.as_ref().is_some_and(|m| m.2.elapsed() > Duration::from_secs(2)) {
             self.playlist_menu = None;
             cx.notify();
         }

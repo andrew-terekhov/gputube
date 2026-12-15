@@ -62,11 +62,11 @@ impl GpuTube {
         };
 
         div()
-            .size_full()
+            .when(self.compact_tall(), |d| d.w_full().gap_2().p_2())
+            .when(self.compact && !self.compact_tall(), |d| d.size_full().gap_2().p_2())
+            .when(!self.compact, |d| d.size_full().gap_3().p_4())
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .child(screen)
             .child({
                 // A DeArrow title, with YouTube's own under it, small.
@@ -226,6 +226,7 @@ impl GpuTube {
             .child(
                 div()
                     .flex()
+                    .when(self.compact, |d| d.flex_wrap())
                     .items_center()
                     .child({
                         let ready = self.casting.is_none() && self.state.is_some();

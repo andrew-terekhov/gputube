@@ -51,7 +51,7 @@ pub(crate) fn history_rows(videos: &[Video]) -> Vec<HistoryRow> {
 pub(crate) const FEED_ID: &str = "feed";
 
 /// Where the project lives; opened by the button at the bottom of Settings.
-pub(crate) const REPO_URL: &str = "https://github.com/antlis/gputube";
+pub(crate) const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// A list being fetched. `Loading` already holds whatever has arrived (or the previous list
 /// during a refresh), so the UI can show it right away.

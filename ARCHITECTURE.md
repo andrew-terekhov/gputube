@@ -23,6 +23,7 @@ Wayland host and media keys, so the rest of the app is shared.
 | --- | --- |
 | `main.rs` | Entry point: the command line and the window. Everything else is in the three modules below. |
 | `app/` | The GPUI app. `mod.rs` holds its state (`GpuTube`) and the per-tick loop; one file per feature: `playback`, `navigation` (Next, back / forward), `casting`, `browse` (tabs, lists, search, links), `subscriptions` (flags, groups, notifications), `session` (login, like, save, Watch later), `library` (downloads), `subtitles`, `video_info`, `input` (shortcuts, Vim mode, hint mode), `menus`, `layout`, `images`, `settings`, `commands` (command line and media-key requests). `app/view/` is the rendering: the player, lists, settings, menus, overlays, description / transcript / comments. |
+| `third_party/gpui/` | gpui 0.2.2 from crates.io, used through `[patch.crates-io]`, with Wayland touchscreen support added (`GPUTUBE-CHANGES.md` lists the changes, marked `// GPUTUBE:`). |
 | `ui/` | Pieces that don't depend on the app's state: theme colours and the tables of toggles and shortcuts, text editing, small widgets (tooltips, skeletons, icon buttons), `icons.rs` (single-colour SVG icons compiled into the binary) and `textsel.rs` (selecting text with the mouse). |
 | `backend/yt.rs` | Lists: the subscriptions feed, playlists, recommendations, search, channel tabs and the subscribed-channels list come from `account.rs` (InnerTube) page by page, with `yt-dlp --flat-playlist -j` as the fallback, streamed line by line. Also downloads. History comes from `account.rs`, with `:ythistory` as the fallback. |
 | `backend/account.rs` | Account actions and the watch history (with Shorts and each entry's day, which yt-dlp's `:ythistory` lacks) through YouTube's internal InnerTube API, authenticated like the web app: browser cookies plus a `SAPISIDHASH` header. Cookies stay in memory. |
@@ -177,3 +178,11 @@ another way:
 none: run the app on a private X display (Xvfb with a window manager, private config, data and
 cache folders, lavapipe for Vulkan), drive it with `xdotool` and compare screenshots. See
 `CLAUDE.md` for the details.
+
+## Compact layout (phones)
+
+A narrow, low or portrait window switches to the compact layout (`update_compact` in
+`app/layout.rs`): one page at a time, kept as the two collapse flags with exactly one set, tabs
+at the bottom and cards instead of rows (`app/view/compact.rs`, `video_card` in
+`app/view/browser.rs`). [docs/mobile.md](docs/mobile.md) has the details, the aarch64 build and
+the PC test bench (`tools/mobile/`).

@@ -486,6 +486,9 @@ impl GpuTube {
             .flatten()
             .collect::<Vec<_>>()
             .join("  ·  ");
+        if self.compact {
+            return self.video_card(id, video, queue, watched, playing, selected, progress, meta, dates, cx);
+        }
         let thumb = self.video_thumb(&video, 96., 54., px(4.), cx);
         let (title, original) = self.shown_title(&video, cx);
         let title_tip = match &original {
@@ -554,6 +557,102 @@ impl GpuTube {
             .children(later)
             .child(action)
             .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| this.play(video.clone(), Some(queue.clone()), cx))
+    }
+
+    /// A compact card's layout: picture beside the text (landscape) or above it, and the
+    /// picture's size. Landscape: as wide as a third of the window.
+    fn card_size(&self) -> (bool, f32, f32) {
+        let wide = self.compact_w > self.compact_h;
+        let tw = if wide { (self.compact_w / 3.).min(320.) } else { self.compact_w - 24. }.max(100.).round();
+        (wide, tw, (tw * 9. / 16.).round())
+    }
+
+    /// A compact card's height.
+    pub(crate) fn card_h(&self) -> f32 {
+        let (wide, _, th) = self.card_size();
+        if wide { th + 16. } else { th + CARD_TEXT_H }
+    }
+
+    /// A video in the compact (phone) layout: the picture across the width, the text under it.
+    /// Its actions are in the ⋮ menu: a touchscreen has no hover and no right click.
+    #[allow(clippy::too_many_arguments)]
+    fn video_card(
+        &mut self,
+        id: impl Into<ElementId>,
+        video: Video,
+        queue: Arc<[Video]>,
+        watched: bool,
+        playing: bool,
+        selected: bool,
+        progress: Option<f32>,
+        meta: String,
+        dates: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let (wide, tw, th) = self.card_size();
+        let thumb = self.video_thumb(&video, tw, th, px(8.), cx);
+        let (title, _) = self.shown_title(&video, cx);
+        let (menu_video, menu_queue) = (video.clone(), queue.clone());
+        div()
+            .id(id)
+            .w_full()
+            .h(px(self.card_h()))
+            .overflow_hidden()
+            .px_3()
+            .pt_2()
+            .flex()
+            .when(!wide, |d| d.flex_col())
+            .gap_2()
+            .cursor_pointer()
+            .when(playing, |d| d.bg(themed(HOVER)))
+            .when(selected, |d| d.bg(themed(BORDER)))
+            .when(watched && !playing && !selected, |d| d.opacity(0.45))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(thumb)
+                    .when_some(progress.filter(|_| !video.live), |d, p| {
+                        d.child(div().absolute().bottom_0().left_0().h(px(4.)).w(px(tw * p)).bg(themed(ACCENT)))
+                    })
+                    .when(video.live, |d| d.child(div().absolute().bottom(px(6.)).right(px(6.)).child(live_badge(false)))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .line_height(relative(1.25))
+                            .child(div().text_color(themed(TEXT)).line_clamp(2).child(title))
+                            .child(div().text_xs().text_color(themed(MUTED)).truncate().child(meta))
+                            .when(!dates.is_empty(), |d| d.child(div().text_xs().text_color(themed(MUTED)).truncate().child(dates))),
+                    )
+                    .child(
+                        div()
+                            .id("row-more")
+                            .flex_none()
+                            .p_2()
+                            .rounded_md()
+                            .child(svg().path(icons::path("more")).size(px(18.)).text_color(themed(MUTED)))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_video_menu(menu_video.clone(), Some(menu_queue.clone()), ev.position(), window, cx);
+                            })),
+                    ),
+            )
+            .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| {
+                this.play(video.clone(), Some(queue.clone()), cx);
+                this.compact_page(true);
+                cx.notify();
+            })
     }
 
     /// History, with a heading before each watched day. Headings are not selectable; `left` is
@@ -743,7 +842,8 @@ impl GpuTube {
                 return self.status("No Shorts.");
             }
         }
-        if partial.is_empty() {
+        // Compact on its side: no room for Continue watching (its videos are in the history too).
+        if partial.is_empty() || (self.compact && !self.compact_tall()) {
             return self.render_history_list(&videos, Some(0), cx);
         }
         let label = |text: &'static str| div().px_3().pt_3().pb_1().text_xs().text_color(themed(MUTED)).child(text);
@@ -762,8 +862,8 @@ impl GpuTube {
             }),
         )
         .track_scroll(self.continue_scroll.clone())
-        // Never taller than its rows.
-        .h(px(self.settings.continue_height.min(offset as f32 * ROW_H)));
+        // Never taller than its rows. Compact: one card (it scrolls).
+        .h(px(if self.compact { self.card_h() } else { self.settings.continue_height.min(offset as f32 * ROW_H) }));
         div()
             .flex()
             .flex_col()
@@ -771,7 +871,7 @@ impl GpuTube {
             .min_h_0()
             .child(label("CONTINUE WATCHING"))
             .child(rows)
-            .child(div().pt_2().child(divider("split-continue", Split::Continue, cx)))
+            .when(!self.compact, |d| d.child(div().pt_2().child(divider("split-continue", Split::Continue, cx))))
             .child(label("HISTORY"))
             .child(div().flex().flex_col().flex_1().min_h_0().child(self.render_history_list(&videos, Some(offset), cx)))
             .into_any_element()

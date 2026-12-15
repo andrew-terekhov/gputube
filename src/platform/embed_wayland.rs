@@ -238,6 +238,8 @@ pub struct WaylandVideo {
     rect: (i32, i32, u32, u32),
     scale: f32,
     wanted: bool,
+    /// Hidden since the window changed size, until the next frame places it (see `resized`).
+    held: bool,
     collapsed: bool,
 }
 
@@ -297,7 +299,7 @@ impl WaylandVideo {
             .name("video".into())
             .spawn(move || render_loop(owned, rx, tx, thread_host, thread_child, thread_conn))
             .map_err(|e| format!("video thread: {e}"))?;
-        Ok(Self { conn, queue, state: State, child, sub, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., wanted: false, collapsed: false })
+        Ok(Self { conn, queue, state: State, child, sub, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., wanted: false, held: false, collapsed: false })
     }
 
     /// The handle the player starts and stops mpv through.
@@ -305,13 +307,22 @@ impl WaylandVideo {
         self.host.clone()
     }
 
-    /// Position in device pixels relative to the app's window (the video area).
-    pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32) {
+    /// Position in device pixels relative to the app's window (the video area); `window` is the
+    /// window's size in device pixels.
+    pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32, window: (u32, u32)) {
+        // The video is opaque. Covering the whole window (fullscreen), it hides the window from the
+        // compositor, which then stops sending it frame callbacks: gpui draws nothing more, not
+        // even the frame that would make the video smaller again (leaving fullscreen, turning the
+        // screen), and the window stays stuck. A row of the window (one logical pixel, black in
+        // fullscreen) stays uncovered at the bottom.
+        let covers = x <= 0 && y <= 0 && x + w as i32 >= window.0 as i32 && y + h as i32 >= window.1 as i32;
+        let h = if covers { h.saturating_sub(scale.max(1.).ceil() as u32 + 1) } else { h };
         let collapsed = w < 40 || h < 40;
         let rect = (x, y, w, h);
-        if rect == self.rect && scale == self.scale && collapsed == self.collapsed {
+        if rect == self.rect && scale == self.scale && collapsed == self.collapsed && !self.held {
             return;
         }
+        self.held = false;
         self.rect = rect;
         self.scale = scale;
         self.collapsed = collapsed;
@@ -337,6 +348,18 @@ impl WaylandVideo {
         (((x - self.rect.0 as f32 / s) * bs).round() as i32, ((y - self.rect.1 as f32 / s) * bs).round() as i32)
     }
 
+    /// The window changed size (a turned screen, fullscreen): hide the video until the next frame
+    /// of the window places it. The compositor may show the window at its old size and place
+    /// until it draws one at the new size, and the video can then cover all of the window that
+    /// is on screen: the compositor stops sending it frame callbacks, gpui never draws that
+    /// frame, and the window stays stuck.
+    pub fn resized(&mut self) {
+        if !self.held {
+            self.held = true;
+            self.apply();
+        }
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
         if self.wanted != visible {
             self.wanted = visible;
@@ -355,7 +378,7 @@ impl WaylandVideo {
         let (lx, ly) = ((self.rect.0 as f32 / scale).round() as i32, (self.rect.1 as f32 / scale).round() as i32);
         let (lw, lh) = (((self.rect.2 as f32 / scale).round() as i32).max(1), ((self.rect.3 as f32 / scale).round() as i32).max(1));
         if debug() {
-            eprintln!("wayland video: at {lx},{ly} {lw}x{lh}, scale {scale}, buffer scale {bs}, viewport {}, shown {}", self.viewport.is_some(), self.wanted && !self.collapsed);
+            eprintln!("wayland video: at {lx},{ly} {lw}x{lh}, scale {scale}, buffer scale {bs}, viewport {}, shown {}", self.viewport.is_some(), self.wanted && !self.collapsed && !self.held);
         }
         // Takes effect with the next commit of the subsurface (the render thread's) and of the
         // window (the app's own frame).
@@ -371,7 +394,7 @@ impl WaylandVideo {
                 (lw * bs, lh * bs)
             }
         };
-        let view = View { w: bw, h: bh, visible: self.wanted && !self.collapsed };
+        let view = View { w: bw, h: bh, visible: self.wanted && !self.collapsed && !self.held };
         let changed = std::mem::replace(&mut *self.host.view.lock().unwrap(), view) != view;
         if changed {
             let _ = self.host.tx.send(Msg::View);

@@ -40,6 +40,11 @@ impl Video {
     pub fn thumb_url(&self) -> String {
         format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", self.id)
     }
+
+    /// The 1280x720 picture, for large thumbnails; not every video has one.
+    pub fn thumb_url_hq(&self) -> String {
+        format!("https://i.ytimg.com/vi/{}/hq720.jpg", self.id)
+    }
 }
 
 /// YouTube's own search filters. yt-dlp's search has none, so these are sent as InnerTube

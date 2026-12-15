@@ -1,5 +1,9 @@
 # GPUTube
 
+> **This fork** adapts GPUTube to Linux phones: a compact touch layout, touchscreen support
+> under Wayland and an aarch64 build. See [docs/mobile.md](docs/mobile.md). Upstream is
+> [antlis/gputube](https://github.com/antlis/gputube); the release links below are upstream's.
+
 [![Latest release](https://img.shields.io/github/v/release/antlis/gputube)](https://github.com/antlis/gputube/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/antlis/gputube/total)](https://github.com/antlis/gputube/releases)
 ![Status: alpha](https://img.shields.io/badge/status-alpha-orange)

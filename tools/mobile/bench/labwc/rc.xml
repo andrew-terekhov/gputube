@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Test compositor: every window maximized without server-side decorations, as on a phone. -->
+<labwc_config>
+  <windowRules>
+    <windowRule identifier="*" serverDecoration="no">
+      <action name="Maximize"/>
+    </windowRule>
+  </windowRules>
+</labwc_config>

@@ -5,7 +5,9 @@
 -- right. It hides after a moment. What only the app can do (previous/next video, subtitles, speed,
 -- picture-in-picture) is passed to it through the user-data/gputube/action property.
 -- Clicks elsewhere on the video keep their meaning: one click pauses, a double click toggles
--- fullscreen.
+-- fullscreen. On a touchscreen (the app sets user-data/gputube/touch in its compact layout) there
+-- is no hover: a tap shows or hides the bar instead, and a double tap on the left or right third
+-- seeks 10 s back or forward (the middle still toggles fullscreen).
 local mp = require 'mp'
 local options = require 'mp.options'
 local utils = require 'mp.utils'
@@ -16,6 +18,7 @@ options.read_options(opts, "gputube-controls")
 local overlay = mp.create_osd_overlay("ass-events")
 local visible = false
 local hide_timer
+local touch = false
 local L = {} -- layout of the current frame: named rectangles {x1, y1, x2, y2}
 
 local LEFT = { "play", "prev", "next", "mute", "vol", "time" }
@@ -298,14 +301,20 @@ local function show()
     render()
     if hide_timer then hide_timer:kill() end
     local x, y = mp.get_mouse_pos()
-    -- stays while the pointer is on the bar itself
-    if layout() and not inside(L.panel, x, y) then
+    -- stays while the pointer is on the bar itself (a finger leaves no pointer there)
+    if touch then
+        hide_timer = mp.add_timeout(3.5, hide)
+    elseif layout() and not inside(L.panel, x, y) then
         hide_timer = mp.add_timeout(2.5, hide)
     end
 end
 
+mp.observe_property("user-data/gputube/touch", "native", function(_, v) touch = v == "yes" end)
+
 mp.observe_property("mouse-pos", "native", function(_, p)
-    if p and p.hover then
+    if touch then
+        return
+    elseif p and p.hover then
         show()
     elseif visible then
         if hide_timer then hide_timer:kill() end
@@ -361,7 +370,10 @@ local function ask_app(what) mp.set_property("user-data/gputube/action", what) e
 
 mp.add_forced_key_binding("MBTN_LEFT", "gputube-click", function()
     local x, y = mp.get_mouse_pos()
-    if not on_bar(x, y) then
+    if not on_bar(x, y) and touch then
+        if visible then hide() else show() end
+        return
+    elseif not on_bar(x, y) then
         mp.commandv("cycle", "pause")
     elseif inside(L.play, x, y) then
         mp.commandv("cycle", "pause")
@@ -401,5 +413,13 @@ end)
 
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "gputube-dblclick", function()
     local x, y = mp.get_mouse_pos()
-    if not on_bar(x, y) then mp.commandv("cycle", "fullscreen") end
+    if on_bar(x, y) then return end
+    local w = mp.get_osd_size()
+    if touch and w and x < w / 3 then
+        mp.commandv("seek", -10)
+    elseif touch and w and x > w * 2 / 3 then
+        mp.commandv("seek", 10)
+    else
+        mp.commandv("cycle", "fullscreen")
+    end
 end)

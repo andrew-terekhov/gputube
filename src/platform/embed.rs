@@ -572,15 +572,19 @@ impl Embed {
         }
     }
 
-    /// Position in device pixels relative to the app's window; `scale` is the window's scale factor.
-    pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32) {
+    /// Position in device pixels relative to the app's window; `scale` is the window's scale factor
+    /// and `window` its size in device pixels.
+    pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32, window: (u32, u32)) {
         match self {
             #[cfg(target_os = "linux")]
             Self::X11(v) => v.place(x, y, w, h),
             #[cfg(target_os = "linux")]
-            Self::Wayland(v) => v.place(x, y, w, h, scale),
+            Self::Wayland(v) => v.place(x, y, w, h, scale, window),
             #[cfg(windows)]
-            Self::Win32(v) => v.place(x, y, w, h),
+            Self::Win32(v) => {
+                let _ = window;
+                v.place(x, y, w, h)
+            }
             #[cfg(not(any(target_os = "linux", windows)))]
             Self::OwnWindow => {}
         }
@@ -611,6 +615,15 @@ impl Embed {
             Self::Win32(v) => v.origin(),
             #[cfg(not(any(target_os = "linux", windows)))]
             Self::OwnWindow => (0, 0),
+        }
+    }
+
+    /// The app's window changed size. Under Wayland the video stays hidden until the window has
+    /// drawn a frame at its new size (see `WaylandVideo::resized`).
+    pub fn resized(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Self::Wayland(v) = self {
+            v.resized();
         }
     }
 

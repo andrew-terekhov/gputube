@@ -28,6 +28,8 @@ pub(crate) fn themed(c: u32) -> gpui::Rgba {
 /// Text and icons on the accent color: light in both themes.
 pub(crate) const ON_ACCENT: u32 = 0xf5f5f5;
 pub(crate) const ROW_H: f32 = 64.;
+/// Compact layout: a card's height under its picture (title, two lines of details).
+pub(crate) const CARD_TEXT_H: f32 = 92.;
 
 /// Height of the column headers (tabs on the left, window buttons on the right), border included.
 pub(crate) const HEADER_H: f32 = 41.;

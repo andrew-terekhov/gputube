@@ -4,6 +4,32 @@ All notable changes to GPUTube. Newest first.
 Versions follow [Semantic Versioning](https://semver.org): while below 1.0, a minor bump (0.2.0)
 may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
+## Unreleased
+
+### Added
+- Compact layout for phones: a window narrower than 600 px, lower than 500 px or more than
+  1.2 times as tall as wide shows one page at a time (the list or the player) with the tabs as a bar at the bottom,
+  videos as large cards with a ⋮ menu, and a bar with the playing video over the tabs. Upright,
+  the video spans the width; on its side, the player sits beside the Recommended / Up next pane.
+- Touchscreens under Wayland: swipe to scroll, with momentum after a fling; tap to click (two
+  quick taps a double click), hold for a right click. gpui 0.2.2 is now vendored in
+  `third_party/gpui` with this added.
+- Compact layout on a phone: turning the screen on its side while a video plays on the player
+  page goes fullscreen, turning it back leaves it; a tap on the video shows or hides the playback
+  bar (instead of pausing), and a double tap on its left or right third seeks 10 s; menus stay
+  open until a tap outside them; cards use YouTube's 1280x720 thumbnails; Continue watching is
+  one card high (hidden on its side).
+- Linux aarch64 build and phone tooling: `tools/mobile/` cross-compiles for aarch64, deploys to a
+  device over ssh, and runs a phone-sized test bench on a PC (see docs/mobile.md).
+- Settings' GitHub button opens this fork's repository (`repository` in Cargo.toml).
+
+### Fixed
+- Wayland: leaving fullscreen, or turning the screen while in it, could leave the window frozen
+  behind the video until the app was restarted (the video covered the whole window, so the
+  compositor stopped asking it to draw). The window's bottom row stays uncovered in fullscreen
+  for this, and is kept black.
+- The first-run screen's buttons wrap in a narrow window.
+
 ## 0.53.13 - 2026-12-15
 
 ### Fixed

@@ -61,6 +61,13 @@ impl GpuTube {
                 }
             }
         }
+        // Large (the compact layout's cards): the 1280x720 picture once it is here, if there is one.
+        if w > 200. {
+            let key = format!("{}-hq", video.id);
+            if !self.thumbs_failed.contains(&key) && matches!(self.thumb(&key, Some(video.thumb_url_hq()), cx), Thumb::Ready(_)) {
+                return self.thumb_el(&key, None, w, h, radius, cx);
+            }
+        }
         self.thumb_el(&video.id, Some(video.thumb_url()), w, h, radius, cx)
     }
 

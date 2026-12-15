@@ -14,6 +14,8 @@ every user-visible change).
 
 ## Layout
 The map of the code, how it fits together and where new code goes: [ARCHITECTURE.md](ARCHITECTURE.md). In short:
+- `third_party/gpui/`: gpui 0.2.2 vendored with Wayland touch support (`[patch.crates-io]`); keep
+  changes there minimal, marked `// GPUTUBE:` and listed in its `GPUTUBE-CHANGES.md`.
 - `src/main.rs`: entry point only (command line, window). The rest is three layers; code uses the ones
   below it, never above (`platform` <- `backend` <- `app` / `ui`):
   - `src/app/`: the GPUI app. `mod.rs` holds the state (`GpuTube`) and `tick`; one file per feature
@@ -41,6 +43,14 @@ The map of the code, how it fits together and where new code goes: [ARCHITECTURE
 - Test instances have no cookies: symlink the browser profile into the private config dir.
 - Never kill the user's running instance (kill test processes by PID, not `pkill -f`).
 - Don't change the user's real playlists or account while testing; undo anything you did.
+
+## Mobile (this fork)
+- The compact (phone) layout, the aarch64 build, running on a device and the PC test bench are in
+  docs/mobile.md; scripts in `tools/mobile/`, skills `mobile-bench`, `cross-build`, `device-run`.
+- Test compact-layout, touch, fullscreen and rotation changes on the bench before a device.
+- No personal data in the repository: no home paths, hostnames, addresses, device models or
+  per-device settings (those go in env vars / `gputube.env` on the device).
+- `origin` is this fork, `upstream` the original project; no PRs upstream.
 
 ## Releases
 - Semantic versioning. To release: move the changelog's entries under a new `## X.Y.Z - date`

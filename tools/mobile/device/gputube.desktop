@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GPUTube
+GenericName=YouTube client
+Comment=Lightweight YouTube client
+Exec=@DIR@/run.sh %u
+Icon=gputube
+Terminal=false
+StartupWMClass=gputube
+Categories=AudioVideo;Video;Player;
+Keywords=youtube;video;mpv;

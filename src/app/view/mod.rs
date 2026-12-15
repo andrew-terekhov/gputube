@@ -1,6 +1,7 @@
 use super::*;
 
 mod browser;
+mod compact;
 mod info;
 mod menus;
 mod overlays;
@@ -43,6 +44,7 @@ fn search_chip(
 
 impl Render for GpuTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_compact(window);
         if let (true, Some(video)) = (self.fullscreen, self.current.clone()) {
             // Only the video; f / Esc (here, or in mpv with its hotkeys on) and a double click leave fullscreen.
             if window.focused(cx).is_none() {
@@ -220,6 +222,9 @@ impl Render for GpuTube {
                         .child(search_chip("search-length", format!("Length: {}", self.search_filter.length.label()), "Cycle the video duration", self.search_filter.length != yt::VideoLength::default(), cycle_length, &self.hint_reg(), cx))
                         .child(search_chip("search-content", format!("Type: {}", self.search_filter.kind.label()), "Cycle videos, any type, and Shorts only", self.search_filter.kind != yt::Content::default(), cycle_content, &self.hint_reg(), cx)),
                 )
+        } else if self.compact {
+            let label = tabs.iter().find(|(_, t)| *t == self.tab).map_or_else(String::new, |(l, _)| l.clone());
+            self.render_compact_header(label, cx)
         } else {
             div()
             .flex()
@@ -285,7 +290,7 @@ impl Render for GpuTube {
         };
 
         // Search mode has a second row of filter chips; the normal header keeps its fixed height.
-        let header = if self.searching { header.flex_none() } else { header.h(px(HEADER_H)).flex_none() };
+        let header = if self.searching || self.compact { header.flex_none() } else { header.h(px(HEADER_H)).flex_none() };
         let header_bar = if self.tab_loading() {
             loading_bar("list-loading").into_any_element()
         } else {
@@ -310,6 +315,7 @@ impl Render for GpuTube {
             .when(self.right_collapsed, |d| d.flex_1())
             .when(!self.right_collapsed, |d| d.w(relative(self.settings.split)).flex_none())
             .min_w_0()
+            .min_h_0()
             .child(header)
             .children(tool_warning)
             .child(header_bar)
@@ -317,9 +323,9 @@ impl Render for GpuTube {
 ;
 
         let player = div().flex().flex_col().min_h_0().child(self.render_player(cx));
-        let right = div().relative().flex().flex_col().flex_1().min_w_0().bg(themed(PANEL));
+        let right = div().relative().flex().flex_col().flex_1().min_w_0().min_h_0().bg(themed(PANEL));
         // Windows already has a title bar; a second row of window buttons just duplicates it.
-        let right = if self.settings.window_buttons && !cfg!(windows) {
+        let right = if self.settings.window_buttons && !cfg!(windows) && !self.compact {
             let control = |id: &'static str, icon: &'static str, tooltip: &'static str, hover: u32, color: u32| {
                 div()
                     .id(id)
@@ -394,68 +400,78 @@ impl Render for GpuTube {
                 }
             }
             };
-            right
-                .child(player.h(if self.lower_full { px(0.).into() } else { relative(self.settings.player) }).overflow_hidden().flex_none())
-                .child(divider("split-player", Split::Player, cx))
-                .child(
-                    div()
-                        .flex()
-                        .px_2()
-                        .border_b_1()
-                        .border_color(themed(BORDER))
-                        .when(show_recs, |d| {
-                            d.child(
-                                tab_button("Recommended", lower == Lower::Recommended).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                    this.show_lower(Lower::Recommended, cx);
-                                }),
-                            )
-                        })
-                        .when(show_desc, |d| {
-                            d.child(tab_button("Description", lower == Lower::Description).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                this.show_lower(Lower::Description, cx);
-                            }))
-                        })
-                        .when(show_transcript, |d| {
-                            d.child(tab_button("Transcript", lower == Lower::Transcript).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                this.show_lower(Lower::Transcript, cx);
-                            }))
-                        })
-                        .when(!chapters.is_empty(), |d| {
-                            d.child(
-                                tab_button(format!("Chapters ({})", chapters.len()), lower == Lower::Chapters).on_click_hinted(
-                                    &self.hint_reg(),
-                                    cx,
-                                    |this, _, _, cx| {
-                                        this.show_lower(Lower::Chapters, cx);
-                                    },
-                                ),
-                            )
-                        })
-                        .when(show_later, |d| {
-                            let label = match &self.watch_later {
-                                Load::Ready(v) if !v.is_empty() => format!("Watch later ({})", v.len()),
-                                _ => "Watch later".to_string(),
-                            };
-                            d.child(tab_button(label, lower == Lower::WatchLater).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                this.show_lower(Lower::WatchLater, cx);
-                            }))
-                        })
-                        .when(show_comments, |d| {
-                            d.child(tab_button("Comments", lower == Lower::Comments).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                this.show_lower(Lower::Comments, cx);
-                            }))
-                        })
-                        .child(
-                            tab_button(
-                                if self.up_next.is_empty() { "Up next".to_string() } else { format!("Up next ({})", self.up_next.len()) },
-                                lower == Lower::UpNext,
-                            )
-                            .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                                this.show_lower(Lower::UpNext, cx);
-                            }),
+            let lower_tabs = div()
+                .id("lower-tabs")
+                .flex()
+                .flex_none()
+                .overflow_x_scroll()
+                .px_2()
+                .border_b_1()
+                .border_color(themed(BORDER))
+                .when(show_recs, |d| {
+                    d.child(
+                        tab_button("Recommended", lower == Lower::Recommended).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                            this.show_lower(Lower::Recommended, cx);
+                        }),
+                    )
+                })
+                .when(show_desc, |d| {
+                    d.child(tab_button("Description", lower == Lower::Description).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        this.show_lower(Lower::Description, cx);
+                    }))
+                })
+                .when(show_transcript, |d| {
+                    d.child(tab_button("Transcript", lower == Lower::Transcript).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        this.show_lower(Lower::Transcript, cx);
+                    }))
+                })
+                .when(!chapters.is_empty(), |d| {
+                    d.child(
+                        tab_button(format!("Chapters ({})", chapters.len()), lower == Lower::Chapters).on_click_hinted(
+                            &self.hint_reg(),
+                            cx,
+                            |this, _, _, cx| {
+                                this.show_lower(Lower::Chapters, cx);
+                            },
                         ),
-                )
-                .child(div().flex().flex_col().flex_1().min_h_0().child(body))
+                    )
+                })
+                .when(show_later, |d| {
+                    let label = match &self.watch_later {
+                        Load::Ready(v) if !v.is_empty() => format!("Watch later ({})", v.len()),
+                        _ => "Watch later".to_string(),
+                    };
+                    d.child(tab_button(label, lower == Lower::WatchLater).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        this.show_lower(Lower::WatchLater, cx);
+                    }))
+                })
+                .when(show_comments, |d| {
+                    d.child(tab_button("Comments", lower == Lower::Comments).on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        this.show_lower(Lower::Comments, cx);
+                    }))
+                })
+                .child(
+                    tab_button(
+                        if self.up_next.is_empty() { "Up next".to_string() } else { format!("Up next ({})", self.up_next.len()) },
+                        lower == Lower::UpNext,
+                    )
+                    .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
+                        this.show_lower(Lower::UpNext, cx);
+                    }),
+                );
+            let lower_pane = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(lower_tabs).child(div().flex().flex_col().flex_1().min_h_0().child(body));
+            if self.compact && !self.compact_tall() {
+                // Compact, landscape: the player on the left, the lower pane beside it.
+                right.flex_row().child(player.w(relative(0.6)).flex_none().overflow_hidden()).child(lower_pane)
+            } else if self.compact {
+                // Compact, portrait: the player is as tall as its 16:9 video and the info under it.
+                right.child(player.flex_none()).child(lower_pane)
+            } else {
+                right
+                    .child(player.h(if self.lower_full { px(0.).into() } else { relative(self.settings.player) }).overflow_hidden().flex_none())
+                    .child(divider("split-player", Split::Player, cx))
+                    .child(lower_pane)
+            }
         } else {
             right.child(player.flex_1())
         };
@@ -503,6 +519,8 @@ impl Render for GpuTube {
         let hint_overlay = self.hints.as_ref().map(|(targets, typed)| hint_labels(targets, typed));
         let sheet = self.show_keys.then(|| self.render_cheatsheet(cx));
         let welcome = self.welcome_visible().then(|| self.render_welcome(cx));
+        let mini_player = if self.compact { self.render_mini_player(cx) } else { None };
+        let bottom_nav = self.compact.then(|| self.render_bottom_nav(cx));
         div()
             .size_full()
             .relative()
@@ -526,9 +544,12 @@ impl Render for GpuTube {
             )
             .bg(themed(BG))
             .text_color(themed(TEXT))
+            .when(self.compact, |d| d.flex_col())
             .children((!self.left_collapsed).then_some(left))
-            .child(divider("split-columns", Split::Columns, cx))
+            .when(!self.compact, |d| d.child(divider("split-columns", Split::Columns, cx)))
             .children((!self.right_collapsed).then_some(right))
+            .children(mini_player)
+            .children(bottom_nav)
             .children(kb_ring)
             .children(self.render_channel_menu(window, cx))
             .children(self.render_video_menu(window, cx))
@@ -595,13 +616,22 @@ impl GpuTube {
         if full {
             screen = screen.size_full();
         } else {
-            // Fills the player section; mpv letterboxes the video inside.
-            screen = screen.w_full().flex_1().min_h_0();
+            // Fills the player section; mpv letterboxes the video inside. Compact: 16:9 across the width.
+            screen = if self.compact_tall() {
+                screen.w_full().flex_none().h(px(((self.compact_w - 16.) * 9. / 16.).round()))
+            } else {
+                screen.w_full().flex_1().min_h_0()
+            };
         }
         match self.thumb(&video.id, Some(video.thumb_url()), cx) {
             Thumb::Ready(path) => screen = screen.child(img(path).size_full().object_fit(ObjectFit::Contain)),
             Thumb::Pending => screen = screen.child(pulse("screen-skeleton", div().size_full().bg(themed(HOVER)))),
             Thumb::Missing => {}
+        }
+        if full {
+            // Under Wayland the video leaves the window's bottom row uncovered (see
+            // WaylandVideo::place): keep that row black rather than the thumbnail's.
+            screen = screen.child(div().absolute().bottom_0().left_0().w_full().h(px(4.)).bg(gpui::black()));
         }
         if self.pip {
             screen = screen.child(
@@ -757,7 +787,9 @@ impl GpuTube {
                     let y = px(b.origin.y) as i32;
                     let r = px(b.origin.x + b.size.width) as i32;
                     let bot = px(b.origin.y + b.size.height) as i32;
-                    embed.borrow_mut().place(x, y, (r - x).max(0) as u32, (bot - y).max(0) as u32, s);
+                    let size = window.viewport_size();
+                    let win = (px(size.width).max(0.) as u32, px(size.height).max(0.) as u32);
+                    embed.borrow_mut().place(x, y, (r - x).max(0) as u32, (bot - y).max(0) as u32, s, win);
                 })
                 .absolute()
                 .top_0()
