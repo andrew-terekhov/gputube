@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowRect, RegisterClassExW, SetWindowPos,
         ShowWindow, GW_CHILD, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, WM_ERASEBKGND, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+        SWP_SHOWWINDOW, WINDOWPOS, WM_ERASEBKGND, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     },
     UI::Input::KeyboardAndMouse::EnableWindow,
@@ -141,6 +141,14 @@ static POPUP_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 static POPUP_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 #[cfg(windows)]
 static POPUP_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(windows)]
+static DESIRED_SX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+#[cfg(windows)]
+static DESIRED_SY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+#[cfg(windows)]
+static DESIRED_SW: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(windows)]
+static DESIRED_SH: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(windows)]
 unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -161,6 +169,24 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         unsafe { GetWindowRect(hwnd, &mut r) };
         unsafe { *(lparam as *mut RECT) = r };
         1
+    } else if msg == WM_WINDOWPOSCHANGING {
+        let wp = lparam as *mut WINDOWPOS;
+        if !wp.is_null() {
+            let sx = DESIRED_SX.load(std::sync::atomic::Ordering::Relaxed);
+            let sy = DESIRED_SY.load(std::sync::atomic::Ordering::Relaxed);
+            let sw = DESIRED_SW.load(std::sync::atomic::Ordering::Relaxed);
+            let sh = DESIRED_SH.load(std::sync::atomic::Ordering::Relaxed);
+            if sx != i32::MIN && sw > 0 && sh > 0 {
+                unsafe {
+                    (*wp).x = sx;
+                    (*wp).y = sy;
+                    (*wp).cx = sw;
+                    (*wp).cy = sh;
+                    (*wp).flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -196,6 +222,8 @@ unsafe extern "system" fn parent_proc(
                 // No z-order change: ownership keeps the popup right above the app window.
                 unsafe {
                     let _ = ClientToScreen(hwnd, &mut pt);
+                    DESIRED_SX.store(pt.x, Relaxed);
+                    DESIRED_SY.store(pt.y, Relaxed);
                     SetWindowPos(popup as HWND, std::ptr::null_mut(), pt.x, pt.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
@@ -317,6 +345,10 @@ impl Win32Video {
             unsafe {
                 // place() gives client coords; the owned popup needs screen coords.
                 let _ = ClientToScreen(self.parent as HWND, &mut pt);
+                DESIRED_SX.store(pt.x, std::sync::atomic::Ordering::Relaxed);
+                DESIRED_SY.store(pt.y, std::sync::atomic::Ordering::Relaxed);
+                DESIRED_SW.store(w as i32, std::sync::atomic::Ordering::Relaxed);
+                DESIRED_SH.store(h as i32, std::sync::atomic::Ordering::Relaxed);
                 SetWindowPos(self.hwnd(), std::ptr::null_mut(), pt.x, pt.y, w as i32, h as i32, SWP_NOACTIVATE);
                 // Keep mpv's child filling the popup; it can drift/move otherwise.
                 let child = GetWindow(self.hwnd(), GW_CHILD);
