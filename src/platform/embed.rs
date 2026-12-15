@@ -193,6 +193,54 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn mpv_child_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    const WM_MOVING: u32 = 0x0216;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_MOVE: usize = 0xF010;
+    const HTCLIENT: isize = 1;
+    if msg == WM_NCHITTEST {
+        return HTCLIENT as LRESULT;
+    }
+    if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MOVE {
+        return 0;
+    }
+    if msg == WM_WINDOWPOSCHANGING {
+        let wp = lparam as *mut WINDOWPOS;
+        if !wp.is_null() {
+            let sw = DESIRED_SW.load(std::sync::atomic::Ordering::Relaxed);
+            let sh = DESIRED_SH.load(std::sync::atomic::Ordering::Relaxed);
+            if sw > 0 && sh > 0 {
+                unsafe {
+                    (*wp).x = 0;
+                    (*wp).y = 0;
+                    (*wp).cx = sw;
+                    (*wp).cy = sh;
+                    (*wp).flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+                }
+            }
+        }
+    } else if msg == WM_MOVING {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut r);
+            *(lparam as *mut RECT) = r;
+        }
+        return 1;
+    } else if msg == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, mpv_child_proc, id) };
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(windows)]
 type SubclassProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> LRESULT;
 
 #[cfg(windows)]
@@ -332,7 +380,11 @@ impl Win32Video {
             // mpv creates its --wid child disabled, so it gets no mouse input (hover, clicks).
             // It may also recreate it on a video output change, hence the handle check.
             let child = GetWindow(self.hwnd(), GW_CHILD) as usize;
-            if child != 0 {
+            if child != 0 && child != self.mpv_child {
+                let _ = SetWindowSubclass(child as HWND, mpv_child_proc, 2, 0);
+                EnableWindow(child as HWND, 1);
+                self.mpv_child = child;
+            } else if child != 0 {
                 EnableWindow(child as HWND, 1);
                 self.mpv_child = child;
             }
