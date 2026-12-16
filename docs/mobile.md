@@ -8,14 +8,32 @@ how to test the phone layout on a PC. The scripts are in `tools/mobile/`.
 
 - **Compact layout** (`src/app/layout.rs`, `src/app/view/compact.rs`). A window narrower than
   600 px, lower than 500 px or more than 1.2 times as tall as wide shows one page at a time: the list or the player.
-  The tabs are a bar at the bottom, videos are cards (`video_card` in `src/app/view/browser.rs`)
-  with a ⋮ menu instead of hover buttons and right click, and the playing video has a bar over the
-  tabs. Upright, the video spans the width; on its side, the player sits beside the lower pane.
+  The bottom bar opens Home, Shorts, Subscriptions, Search and You. Home requests YouTube
+  recommendations. Guests get a topic mix if YouTube returns no feed. Subscriptions require
+  sign-in and the corresponding setting. Shorts requests a sequence from YouTube with the
+  configured account. When that fails, it uses Shorts from the same account's Home feed.
+  Home and Recommended show Shorts in a horizontally scrolling shelf. Swipe up over a
+  playing Short outside fullscreen to move to the next clip in its queue.
+  You groups enabled personal sections and Settings. Tap a channel portrait to open the
+  channel or ⋮ for video actions. Portrait cards use full-width previews.
+  Swipe down on the embedded video or tap Minimize to return to the list. Swipe up
+  on the mini-player or tap it to reopen the video. Its play button toggles playback.
+  In portrait the video surface moves between those positions over 340 ms.
+  Fullscreen ignores the minimize gesture. Upright, the video spans the width. In landscape it sits beside the lower pane.
+  Swipe the row of actions sideways to reach additional buttons. See the [UI roadmap](ios-roadmap.md).
   The page is kept as the two collapse flags of the desktop layout, exactly one set.
 - **Turning the screen** on the player page while a video plays goes fullscreen, turning it back
   leaves it (`update_compact`).
-- **Playback bar for touch** (`src/controls.lua`, `user-data/gputube/touch`): a tap shows or hides
-  the bar instead of pausing, a double tap on the left or right third seeks 10 s.
+- **Playback controls** (`src/app/view/touch.rs`, `src/platform/embed_wayland/overlay.rs`).
+  On Wayland with viewporter the compositor draws a separate transparent surface above the
+  video. Other backends keep the mpv Lua overlay. A tap shows or hides
+  the controls. Tap the center button to play or pause. Double-tap the left or right third
+  away from buttons to seek 10 s. Controls use the window scale,
+  stay visible on pause once shown, and hide after four seconds during playback.
+  Portrait fullscreen reserves space for the display cutout and home indicator.
+  Closing picture-in-picture transfers playback back to the embedded player at the last
+  observed position and pause state. On phones, Play in separate window for the current
+  video follows the same path. Other videos can still play independently.
 - **Menus** stay open until a tap outside them (they close by themselves only when a pointer has
   left them).
 - **Touchscreen in gpui** (`third_party/gpui`, see its `GPUTUBE-CHANGES.md`): gpui 0.2.2 doesn't

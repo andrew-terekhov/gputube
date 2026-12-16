@@ -1,6 +1,12 @@
 use super::*;
 
 impl GpuTube {
+    pub(crate) fn compact_size(window: &Window) -> bool {
+        let size = window.viewport_size();
+        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        w < 600. || h < 500. || h > w * 1.2
+    }
+
     /// Compact layout for a window narrower than 600 px, lower than 500 px or taller than wide
     /// (a phone, either way round). Called
     /// every frame. A handler that shows a column clears its collapse flag: with both clear,
@@ -8,7 +14,13 @@ impl GpuTube {
     pub(crate) fn update_compact(&mut self, window: &Window) {
         let size = window.viewport_size();
         let (w, h) = (f32::from(size.width), f32::from(size.height));
-        let compact = w < 600. || h < 500. || h > w * 1.2;
+        let compact = Self::compact_size(window);
+        if self.compact_transition.is_some()
+            && ((w - self.compact_w).abs() > 1. || (h - self.compact_h).abs() > 1.)
+        {
+            self.compact_transition = None;
+            self.sync_embed();
+        }
         (self.compact_w, self.compact_h) = (w, h);
         // A phone turned on its side while a video plays on the player page goes fullscreen, and
         // back upright leaves it again, as YouTube's app does.
@@ -27,12 +39,17 @@ impl GpuTube {
             self.auto_fullscreen = false;
         }
         self.landscape = Some(landscape);
+        self.player.set_touch(if compact { window.scale_factor() } else { 0. });
         if compact != self.compact {
             self.compact = compact;
-            self.player.set_touch(compact);
+            self.compact_transition = None;
             if compact {
-                self.compact_page(false);
+                self.compact_watch = false;
+                self.left_collapsed = false;
+                self.right_collapsed = true;
+                self.sync_embed();
             } else {
+                self.compact_watch = false;
                 self.left_collapsed = false;
                 self.right_collapsed = false;
                 self.sync_embed();
@@ -41,6 +58,10 @@ impl GpuTube {
             self.compact_page(!self.compact_watch);
         } else if compact {
             self.compact_watch = self.left_collapsed;
+        }
+        let _ = self.compact_transition_rect();
+        if self.compact_transition.is_some() {
+            window.request_animation_frame();
         }
     }
 
@@ -51,10 +72,88 @@ impl GpuTube {
 
     /// Compact layout: show the player page (`watch`) or the list.
     pub(crate) fn compact_page(&mut self, watch: bool) {
+        let mut animated = false;
+        if watch != self.compact_watch {
+            let now = Instant::now();
+            let can_animate = self.compact
+                && self.compact_tall()
+                && !self.fullscreen
+                && self.current.is_some()
+                && self.embed.is_some()
+                && self.embed_content_allowed();
+            if can_animate {
+                animated = true;
+                let from = self.compact_transition
+                    .and_then(|transition| transition.rect(now))
+                    .unwrap_or_else(|| self.compact_video_rect(self.compact_watch));
+                let to = self.compact_video_rect(watch);
+                self.compact_transition = Some(CompactTransition { from, to, started: now });
+                // Expanding from the mini-player starts with mpv hidden. Hold its old full-size
+                // surface until the first animation canvas has placed it at the thumbnail.
+                if watch {
+                    if let Some(embed) = &self.embed {
+                        let mut embed = embed.borrow_mut();
+                        embed.resized();
+                        embed.set_visible(false);
+                    }
+                }
+            } else {
+                self.compact_transition = None;
+            }
+        }
         self.compact_watch = watch;
         self.left_collapsed = watch;
         self.right_collapsed = !watch;
-        self.sync_embed();
+        if !animated {
+            self.sync_embed();
+        }
+    }
+
+    fn compact_video_rect(&self, watch: bool) -> CompactVideoRect {
+        if watch {
+            let h = if self.current.as_ref().is_some_and(|video| video.short) {
+                (self.compact_w * 16. / 9.)
+                    .min(self.compact_h - 300.)
+                    .max(self.compact_w * 9. / 16.)
+            } else {
+                (self.compact_w * 9. / 16.).round()
+            };
+            CompactVideoRect {
+                x: 0.,
+                y: 0.,
+                w: self.compact_w,
+                h: h.round(),
+            }
+        } else {
+            // The mini-player's 71×40 thumbnail is centered in its 56 px bar, with 12 px
+            // horizontal padding; the 56 px navigation bar sits immediately beneath it.
+            CompactVideoRect {
+                x: 12.,
+                y: self.compact_h - 2. * 56. + 8.,
+                w: 71.,
+                h: 40.,
+            }
+        }
+    }
+
+    /// The rectangle to use for the moving video overlay this frame. Also expires the transition
+    /// and restores normal embedded-video visibility when it reaches its destination.
+    pub(crate) fn compact_transition_rect(&mut self) -> Option<CompactVideoRect> {
+        if self.fullscreen || !self.compact || !self.compact_tall() {
+            if self.compact_transition.take().is_some() {
+                self.sync_embed();
+            }
+            return None;
+        }
+        let transition = self.compact_transition?;
+        match transition.rect(Instant::now()) {
+            Some(rect) => Some(rect),
+            None => {
+                self.compact_transition = None;
+                self.sync_embed();
+                None
+            }
+        }
     }
 
     /// At most one column is hidden: hiding one brings the other back.

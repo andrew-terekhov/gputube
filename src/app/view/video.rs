@@ -62,12 +62,12 @@ impl GpuTube {
         };
 
         div()
-            .when(self.compact_tall(), |d| d.w_full().gap_2().p_2())
+            .when(self.compact_tall(), |d| d.w_full().gap_2().px_3().pb_2())
             .when(self.compact && !self.compact_tall(), |d| d.size_full().gap_2().p_2())
             .when(!self.compact, |d| d.size_full().gap_3().p_4())
             .flex()
             .flex_col()
-            .child(screen)
+            .child(if self.compact_tall() { screen.mx(px(-12.)).w(px(self.compact_w)) } else { screen })
             .child({
                 // A DeArrow title, with YouTube's own under it, small.
                 let (title, original) = self.shown_title(&video, cx);
@@ -75,7 +75,7 @@ impl GpuTube {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_color(themed(TEXT)).line_clamp(2).child(self.linked_text(format!("title-{}", video.id), title, cx)))
+                    .child(div().when(self.compact, |d| d.text_lg().font_weight(gpui::FontWeight::BOLD)).text_color(themed(TEXT)).line_clamp(2).child(self.linked_text(format!("title-{}", video.id), title, cx)))
                     .when_some(original, |d, o| d.child(div().text_xs().text_color(themed(MUTED)).truncate().child(format!("Original title: {o}"))))
             })
             .child(info)
@@ -226,11 +226,12 @@ impl GpuTube {
             .child(
                 div()
                     .flex()
-                    .when(self.compact, |d| d.flex_wrap())
+                    .id("video-actions")
+                    .when(self.compact, |d| d.flex_none().overflow_x_scroll())
                     .items_center()
                     .child({
                         let ready = self.casting.is_none() && self.state.is_some();
-                        icon_button("video-refresh", "refresh", "Reload the video at the same position", ready)
+                        self.video_action("video-refresh", "refresh", "Reload the video at the same position", ready)
                             .when(ready, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.refresh_video(cx)))
                     })
                             .when(self.settings.history_buttons, |d| {
@@ -239,15 +240,15 @@ impl GpuTube {
                                 let (can_back, can_next) = (idle && back.is_some(), idle && next.is_some());
                                 let title = |i: Option<usize>| i.and_then(|i| self.nav.get(i)).map(|v| v.title.clone());
                                 d.child(
-                                    icon_button("nav-back", "arrow-left", format!("Back: {} (Alt+←)", title(back).unwrap_or_else(|| "nothing earlier".into())), can_back)
+                                    self.video_action("nav-back", "arrow-left", format!("Back: {} (Alt+←)", title(back).unwrap_or_else(|| "nothing earlier".into())), can_back)
                                         .when(can_back, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.nav_go(false, cx))),
                                 )
                                 .child(
-                                    icon_button("nav-forward", "arrow-right", format!("Forward: {} (Alt+→)", title(next).unwrap_or_else(|| "nothing later".into())), can_next)
+                                    self.video_action("nav-forward", "arrow-right", format!("Forward: {} (Alt+→)", title(next).unwrap_or_else(|| "nothing later".into())), can_next)
                                         .when(can_next, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.nav_go(true, cx))),
                                 )
                             })
-                            .when(self.account_buttons_shown(), |d| d.children(self.account_buttons_els(cx)))
+                            .when(self.account_buttons_shown() && (!self.compact || self.cfg.has_auth()), |d| d.children(self.account_buttons_els(cx)))
                             .when(self.settings.download_button, |d| {
                                 let saved = self.library.iter().find(|s| s.video.id == video.id).map(|s| s.path.clone());
                                 let (tip_text, enabled) = match self.downloads.get(&video.id) {
@@ -258,7 +259,7 @@ impl GpuTube {
                                 };
                                 let v = video.clone();
                                 d.child(
-                                    icon_button("download", "download", tip_text, enabled)
+                                    self.video_action("download", "download", tip_text, enabled)
                                         .when(enabled, |d| d.on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| this.download(v.clone(), cx))),
                                 )
                             })
@@ -267,7 +268,7 @@ impl GpuTube {
                                 let many = targets.len() > 1;
                                 d.children(targets.into_keys().enumerate().map(|(i, name)| {
                                     let target = name.clone();
-                                    icon_button(("cast", i), "cast", format!("Cast to {name}{}", if i == 0 && !many { " (T)" } else { "" }), true)
+                                    self.video_action(("cast", i), "cast", format!("Cast to {name}{}", if i == 0 && !many { " (T)" } else { "" }), true)
                                         .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| this.cast_to(Some(target.clone()), cx))
                                 }))
                             })
@@ -276,31 +277,42 @@ impl GpuTube {
                                 let key = if self.settings.vim { "v" } else { "V" };
                                 let tip_text = format!("Subtitles {} ({key})", if on { "on" } else { "off" });
                                 d.child(
-                                    icon_button("subtitles", if on { "cc" } else { "cc-off" }, tip_text, true)
+                                    self.video_action("subtitles", if on { "cc" } else { "cc-off" }, tip_text, true)
                                         .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.toggle_subtitles(cx)),
                                 )
                             })
                             .when(self.settings.share_button, |d| {
                                 let key = if self.settings.vim { "yy" } else { "C" };
                                 d.child(
-                                    icon_button("share", "share", format!("Copy link ({key})"), true)
+                                    self.video_action("share", "share", format!("Copy link ({key})"), true)
                                         .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.copy_link(cx)),
                                 )
                             })
                             .when(self.settings.share_time_button, |d| {
                                 let key = if self.settings.vim { "yt" } else { "⇧C" };
                                 d.child(
-                                    icon_button("share-time", "recent", format!("Copy link at the current time ({key})"), true)
+                                    self.video_action("share-time", "recent", format!("Copy link at the current time ({key})"), true)
                                         .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.copy_link_at_time(cx)),
                                 )
                             })
                             .when(self.settings.browser_button, |d| {
                                 d.child(
-                                    icon_button("browser", "browser", if self.settings.vim { "Open in browser (o)" } else { "Open in browser (O)" }, true)
+                                    self.video_action("browser", "browser", if self.settings.vim { "Open in browser (o)" } else { "Open in browser (O)" }, true)
                                         .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.open_in_browser(cx)),
                                 )
                             })
                 )
+    }
+
+    fn video_action(
+        &self,
+        id: impl Into<ElementId>,
+        icon: &str,
+        tooltip: impl Into<SharedString>,
+        enabled: bool,
+    ) -> Stateful<gpui::Div> {
+        icon_button(id, icon, tooltip, enabled)
+            .when(self.compact, |d| d.flex_none().rounded_full().p(px(14.)))
     }
 
     /// Mute button and a ten-step volume bar (click a step to set the volume).
@@ -342,27 +354,27 @@ impl GpuTube {
         if set.subscribe_button && (!ready || s.channel_id.is_some()) {
             let (icon, tip) = if s.subscribed { ("subscribed", "Unsubscribe") } else { ("subscribe", "Subscribe") };
             out.push(
-                icon_button("subscribe", icon, tip, ready)
+                self.video_action("subscribe", icon, tip, ready)
                     .when(ready && !s.subscribed, |d| d.bg(themed(ACCENT)))
                     .when(ready, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.toggle_subscribe(cx))),
             );
         }
         if set.save_button {
-            out.push(icon_button("save", "save", "Save to playlist", ready).when(ready, |d| {
+            out.push(self.video_action("save", "save", "Save to playlist", ready).when(ready, |d| {
                 d.on_click_hinted(&self.hint_reg(), cx, |this, _, window, cx| {
                     if this.saving { this.close_save(cx) } else { this.open_save(window, cx) }
                 })
             }));
         }
         if set.watch_later_button {
-            out.push(icon_button("watch-later", "watch-later", "Watch later (W)", ready).when(ready, |d| {
+            out.push(self.video_action("watch-later", "watch-later", "Watch later (W)", ready).when(ready, |d| {
                 d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.watch_later(cx))
             }));
         }
         if set.like_button {
             let (icon, tip) = if s.liked { ("liked", "Remove like") } else { ("like", "Like") };
             out.push(
-                icon_button("like", icon, tip, ready)
+                self.video_action("like", icon, tip, ready)
                     // Red while liked, so the state is obvious.
                     .when(ready && s.liked, |d| d.bg(themed(ACCENT)))
                     .when(ready, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.toggle_like(cx))),
@@ -371,7 +383,7 @@ impl GpuTube {
         if set.dislike_button {
             let (icon, tip) = if s.disliked { ("disliked", "Remove dislike") } else { ("dislike", "Dislike") };
             out.push(
-                icon_button("dislike", icon, tip, ready)
+                self.video_action("dislike", icon, tip, ready)
                     .when(ready && s.disliked, |d| d.bg(themed(ACCENT)))
                     .when(ready, |d| d.on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.toggle_dislike(cx))),
             );

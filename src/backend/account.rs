@@ -224,7 +224,7 @@ fn signed_out(response: &Value) -> bool {
 fn needs_login(endpoint: &str, body: &Value) -> bool {
     match endpoint {
         "next" | "search" | "player" | "navigation/resolve_url" => false,
-        "browse" => matches!(body["browseId"].as_str(), Some("FEhistory" | "FEsubscriptions" | "FEchannels" | "FEplaylist_aggregation" | "VLWL" | "VLLL")),
+        "browse" => matches!(body["browseId"].as_str(), Some("FEhistory" | "FEsubscriptions" | "FEchannels" | "FEplaylist_aggregation" | "FEwhat_to_watch" | "FEshorts" | "VLWL" | "VLLL")),
         _ => true,
     }
 }
@@ -464,6 +464,33 @@ impl Account {
     pub fn browse_videos(&self, browse_id: &str, limit: usize, on: &mut dyn FnMut(Video)) -> Result<usize, String> {
         let first = self.post("browse", json!({ "browseId": browse_id }))?;
         self.paged("browse", first, limit, collect_videos, |v| &v.id, on)
+    }
+
+    /// The Shorts tab requests a seedless item, then follows YouTube's sequence token.
+    /// Keep both calls on the same account. The sequence contains IDs without titles.
+    pub fn shorts_sequence(&self) -> Result<Vec<String>, String> {
+        let first = self.post("reel/reel_item_watch", json!({
+            "params": "CAw%3D", "playerParams": "8AEBuAQMkAcC",
+            "inputType": "REEL_WATCH_INPUT_TYPE_SEEDLESS",
+            "sequenceProvider": "REEL_WATCH_SEQUENCE_PROVIDER_RPC",
+            "disablePlayerResponse": true
+        }))?;
+        let mut ids = Vec::new();
+        add_reel_id(&first["replacementEndpoint"], &mut ids);
+        let mut token = first["sequenceContinuation"].as_str().map(str::to_owned);
+        for _ in 0..2 {
+            let Some(t) = token.take() else { break };
+            let page = match self.post("reel/reel_watch_sequence", json!({"continuation": t})) {
+                Ok(page) => page,
+                Err(e) if e == SIGNED_OUT || ids.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            for entry in page["entries"].as_array().into_iter().flatten() {
+                add_reel_id(&entry["command"], &mut ids);
+            }
+            token = page["continuationEndpoint"]["continuationCommand"]["token"].as_str().map(str::to_owned);
+        }
+        Ok(ids)
     }
 
     /// Search results, page by page, until `limit`. `params` is the base64 protobuf of the UI's filters.
@@ -887,7 +914,10 @@ fn history_video(v: &Value, day: &str) -> Option<Video> {
         }
     });
     let mut live = false;
+    let mut short = false;
     walk(v, &mut |key, v| {
+        if key == "reelWatchEndpoint" && v["videoId"] == id { short = true; }
+        if key == "webCommandMetadata" && v["url"].as_str().is_some_and(|url| url.starts_with("/shorts/")) { short = true; }
         if key == "thumbnailBadgeViewModel" {
             let text = v["text"].as_str().unwrap_or_default();
             live |= text.eq_ignore_ascii_case("live") || v["badgeStyle"].as_str().is_some_and(|s| s.contains("LIVE"));
@@ -901,7 +931,7 @@ fn history_video(v: &Value, day: &str) -> Option<Video> {
         channel: parts[0]["text"]["content"].as_str().map(String::from),
         channel_url: channel_id.map(|c| format!("https://www.youtube.com/channel/{c}")),
         duration,
-        short: false,
+        short,
         views: parts[1]["text"]["content"].as_str().and_then(parse_views),
         watched: Some(day.to_string()).filter(|d| !d.is_empty()),
         live,
@@ -917,6 +947,7 @@ fn collect_videos(page: &Value) -> Vec<Video> {
     walk(page, &mut |key, v| match key {
         "lockupViewModel" => out.extend(history_video(v, "")),
         "shortsLockupViewModel" => out.extend(history_short(v, "")),
+        "reelItemRenderer" => out.extend(reel_video(v)),
         "videoRenderer" | "gridVideoRenderer" | "compactVideoRenderer" | "playlistVideoRenderer" => out.extend(renderer_video(v)),
         _ => {}
     });
@@ -943,7 +974,9 @@ fn renderer_video(v: &Value) -> Option<Video> {
         channel,
         channel_url: channel_id.map(|c| format!("https://www.youtube.com/channel/{c}")),
         duration,
-        short: v["navigationEndpoint"]["reelWatchEndpoint"].is_object(),
+        short: v["navigationEndpoint"]["reelWatchEndpoint"].is_object()
+            || v["navigationEndpoint"]["commandMetadata"]["webCommandMetadata"]["url"].as_str().is_some_and(|u| u.starts_with("/shorts/"))
+            || v["thumbnailOverlays"].as_array().is_some_and(|items| items.iter().any(|o| o["thumbnailOverlayTimeStatusRenderer"]["style"] == "SHORTS")),
         views: views.as_deref().and_then(parse_views),
         watched: None,
         live,
@@ -960,8 +993,36 @@ fn full_text(v: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn add_reel_id(command: &Value, ids: &mut Vec<String>) {
+    if let Some(id) = command["reelWatchEndpoint"]["videoId"].as_str() {
+        if id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && !ids.iter().any(|old| old == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+}
+
+fn reel_video(v: &Value) -> Option<Video> {
+    let id = v["videoId"].as_str().filter(|id| id.len() == 11)?.to_string();
+    Some(Video {
+        title: v.get("headline").and_then(full_text).unwrap_or_else(|| id.clone()),
+        channel: None,
+        channel_url: None,
+        duration: None,
+        short: true,
+        views: v.get("viewCountText").and_then(full_text).as_deref().and_then(parse_views),
+        watched: None,
+        live: false,
+        id,
+    })
+}
+
 fn history_short(v: &Value, day: &str) -> Option<Video> {
-    let id = v["onTap"]["innertubeCommand"]["reelWatchEndpoint"]["videoId"].as_str()?.to_string();
+    let id = v["onTap"]["innertubeCommand"]["reelWatchEndpoint"]["videoId"].as_str()
+        .or_else(|| v["onTap"]["innertubeCommand"]["watchEndpoint"]["videoId"].as_str())
+        .or_else(|| v["entityId"].as_str().and_then(|id| id.strip_prefix("shorts-shelf-item-")))
+        .filter(|id| id.len() == 11)?.to_string();
     let meta = &v["overlayMetadata"];
     Some(Video {
         title: meta["primaryText"]["content"].as_str().unwrap_or(&id).to_string(),
@@ -1243,6 +1304,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sequence_preserves_order_and_ignores_duplicate_and_non_video_entries() {
+        let mut ids = Vec::new();
+        for id in ["abcdefghijk", "12345678901", "abcdefghijk", "bad&videoid"] {
+            add_reel_id(&json!({"reelWatchEndpoint": {"videoId": id}}), &mut ids);
+        }
+        add_reel_id(&json!({"adSlotRenderer": {}}), &mut ids);
+        assert_eq!(ids, ["abcdefghijk", "12345678901"]);
+    }
+
+    #[test]
+    fn browse_reels_have_short_metadata() {
+        let items = collect_videos(&json!({"contents": [
+            {"reelItemRenderer": {"videoId": "12345678901", "headline": {"simpleText": "Example"}}},
+            {"reelItemRenderer": {"videoId": "bad"}}
+        ]}));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].short);
+        assert_eq!(items[0].title, "Example");
+    }
+
+    #[test]
+    fn home_shelves_parse_shorts_and_keep_regular_videos_distinct() {
+        let page = json!({"contents": [
+            {"richItemRenderer": {"content": {"videoRenderer": {"videoId": "abcdefghijk", "title": {"runs": [{"text": "Long video"}]}}}}},
+            {"richSectionRenderer": {"content": {"richShelfRenderer": {"contents": [
+                {"shortsLockupViewModel": {"onTap": {"innertubeCommand": {"reelWatchEndpoint": {"videoId": "12345678901"}}}, "overlayMetadata": {"primaryText": {"content": "Short one"}}}},
+                {"reelItemRenderer": {"videoId": "12345678902", "headline": {"simpleText": "Short two"}}},
+                {"shortsLockupViewModel": {"entityId": "shorts-shelf-item-12345678903", "overlayMetadata": {"primaryText": {"content": "Short three"}}}}
+            ]}}}}
+        ]});
+        let items = collect_videos(&page);
+        assert_eq!(items.len(), 4);
+        assert!(!items[0].short);
+        assert!(items[1..].iter().all(|v| v.short));
+        assert_eq!(items[3].title, "Short three");
+    }
+
+    #[test]
     fn history_days_become_actual_dates() {
         let monday = (2026, 12, 7);
         assert_eq!(watched_day_at("Today", monday), "Dec 7");
@@ -1291,7 +1390,7 @@ mod tests {
     #[test]
     fn only_account_requests_need_the_login() {
         let browse = |id: &str| json!({ "browseId": id });
-        for id in ["FEhistory", "FEsubscriptions", "FEchannels", "FEplaylist_aggregation", "VLWL", "VLLL"] {
+        for id in ["FEhistory", "FEsubscriptions", "FEchannels", "FEplaylist_aggregation", "FEwhat_to_watch", "FEshorts", "VLWL", "VLLL"] {
             assert!(needs_login("browse", &browse(id)), "{id}");
         }
         // Public: a channel, a public playlist, a continuation, a video, search.

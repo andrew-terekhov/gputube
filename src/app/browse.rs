@@ -164,6 +164,14 @@ impl GpuTube {
     pub(crate) fn load_tab(&mut self, cx: &mut Context<Self>) {
         match self.tab {
             Tab::Settings => {}
+            Tab::Home => {
+                if self.cfg.has_auth() {
+                    self.fetch(cx, "home", |s| &mut s.home, Some("home".into()), yt::recommendations);
+                } else {
+                    self.load_anon(cx);
+                }
+            }
+            Tab::Shorts => self.fetch(cx, "shorts-feed", |s| &mut s.shorts_feed, None, yt::shorts_feed),
             Tab::Downloads => self.prune_library(),
             Tab::Search => self.run_search(cx),
             Tab::History if self.history_local() => {}
@@ -539,6 +547,8 @@ impl GpuTube {
         }
         let idle = match tab {
             Tab::Search | Tab::Settings | Tab::Downloads => false,
+            Tab::Home => if self.cfg.has_auth() { matches!(self.home, Load::Idle | Load::Failed(_)) } else { matches!(self.anon, Load::Idle | Load::Failed(_)) },
+            Tab::Shorts => matches!(self.shorts_feed, Load::Idle | Load::Failed(_)),
             // Local history is already in memory.
             Tab::History if self.history_local() => false,
             // Logged out: only fetch the anonymous home the first time (or after a failure).
@@ -559,6 +569,8 @@ impl GpuTube {
     pub(crate) fn tab_loading(&self) -> bool {
         match self.tab {
             Tab::Settings | Tab::Downloads => false,
+            Tab::Home => if self.cfg.has_auth() { matches!(self.home, Load::Loading(_)) } else { matches!(self.anon, Load::Loading(_)) },
+            Tab::Shorts => matches!(self.shorts_feed, Load::Loading(_)),
             Tab::Search => matches!(self.search, Load::Loading(_)),
             Tab::History if self.history_local() => false,
             Tab::History => matches!(self.yt_history, Load::Loading(_)),
@@ -587,13 +599,10 @@ impl GpuTube {
         // Only the home feed is the same every time, so only it is cached.
         self.fetch(cx, "recs", |s| &mut s.recs, auth.then(|| "recs".into()), move |cfg, on| {
             if auth {
-                match yt::recommendations(cfg, on) {
-                    Err(e) if channel.is_none() => return Err(e),
-                    Err(_) => {}
-                    ok => return ok,
-                }
+                yt::recommendations(cfg, on)
+            } else {
+                yt::channel_uploads(cfg, &channel.unwrap(), on)
             }
-            yt::channel_uploads(cfg, &channel.unwrap(), on)
         });
     }
 
@@ -617,6 +626,8 @@ impl GpuTube {
         };
         match self.tab {
             Tab::Settings => Vec::new(),
+            Tab::Home => videos(self.wanted(if self.cfg.has_auth() { self.home.items() } else { self.anon.items() }.iter().filter(|v| !v.short).cloned().collect())),
+            Tab::Shorts => videos(self.wanted(self.shorts_feed.items().to_vec())),
             Tab::Search => videos(self.wanted(self.search.items().to_vec())),
             Tab::Downloads => videos(self.library_videos()),
             Tab::History => {

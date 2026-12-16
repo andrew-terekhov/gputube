@@ -57,6 +57,17 @@ pub(crate) struct GpuTube {
     pub(crate) dragging: Option<Split>,
     /// Pointer y and Continue watching height when that drag started.
     pub(crate) drag_from: (f32, f32),
+    /// Pointer press on the video, deferred until release so a vertical drag does not click mpv.
+    pub(crate) video_swipe_start: Option<gpui::Point<Pixels>>,
+    pub(crate) video_swipe_active: bool,
+    pub(crate) video_click_count: usize,
+    /// Touch scroll accumulation for swipe down on the video and swipe up on the mini-player.
+    pub(crate) video_touch_swipe: SwipeMotion,
+    pub(crate) mini_touch_swipe: SwipeMotion,
+    pub(crate) mini_swipe_start: Option<gpui::Point<Pixels>>,
+    pub(crate) mini_swipe_active: bool,
+    /// The current compact watch/mini-player transition, if one is in flight.
+    pub(crate) compact_transition: Option<CompactTransition>,
     pub(crate) continue_scroll: UniformListScrollHandle,
     pub(crate) tab: Tab,
     pub(crate) subs: Browser,
@@ -72,6 +83,8 @@ pub(crate) struct GpuTube {
     pub(crate) yt_history_asked: Option<Instant>,
     pub(crate) playlists: Browser,
     pub(crate) recs: Load<Video>,
+    pub(crate) home: Load<Video>,
+    pub(crate) shorts_feed: Load<Video>,
     /// Watch later, for its tab under the player; fetched when the tab is first shown.
     pub(crate) watch_later: Load<Video>,
     /// Description of the video `description_for` (one item); fetched when its tab is first shown.
@@ -93,7 +106,7 @@ pub(crate) struct GpuTube {
     pub(crate) comments_limit: usize,
     /// Latest uploads across subscriptions, for the "New uploads" row and per-channel counts.
     pub(crate) feed: Load<Video>,
-    /// The logged-out home: a random anonymous mix (see `yt::anonymous`).
+    /// The logged-out home: recommendations or an anonymous mix (see `yt::anonymous`).
     pub(crate) anon: Load<Video>,
     pub(crate) seen: Seen,
     pub(crate) query: String,
@@ -141,6 +154,10 @@ pub(crate) struct GpuTube {
     pub(crate) hints: Option<(Vec<HintTarget>, String)>,
     /// Picture-in-picture: mpv plays in its own small always-on-top window.
     pub(crate) pip: bool,
+    /// Last known position and pause state while moving the current video between windows.
+    pub(crate) pip_resume: Option<(String, f64, bool)>,
+    /// Discard IPC replies from a player replaced while a query was in flight.
+    pub(crate) player_generation: u64,
     /// Set while the video plays on a cast receiver (see `Casting`).
     pub(crate) casting: Option<Casting>,
     /// Closing the window was asked while casting: the dialog offers to stop the receiver too.
@@ -189,6 +206,8 @@ pub(crate) struct GpuTube {
     /// Compact (phone) layout: a narrow or portrait window shows one page at a time, the list or
     /// the player (one of the collapse flags above set), with the tabs at the bottom.
     pub(crate) compact: bool,
+    pub(crate) controls_since: Option<Instant>,
+    pub(crate) controls_tap: u64,
     /// In compact layout: the player page is shown (else the list).
     pub(crate) compact_watch: bool,
     /// The window's width, for compact sizes that follow it (cards, the 16:9 video).
@@ -385,7 +404,9 @@ impl GpuTube {
         });
         // Logged out: no account tabs, no restored video — the anonymous home takes over.
         let restore = cfg.has_auth().then(|| history.last()).flatten().map(|w| w.video.clone());
-        let tab = if cfg.has_auth() {
+        let tab = if Self::compact_size(window) {
+            Tab::Home
+        } else if cfg.has_auth() {
             [(settings.subscriptions, Tab::Subscriptions), (settings.playlists, Tab::Playlists), (settings.history, Tab::History)]
                 .into_iter()
                 .find_map(|(on, tab)| on.then_some(tab))
@@ -412,13 +433,17 @@ impl GpuTube {
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
-                let Ok(socket) = this.update(cx, |this, _| this.player.socket_if_alive()) else { break };
+                let Ok((socket, generation)) = this.update(cx, |this, _| (this.player.socket_if_alive(), this.player_generation)) else { break };
                 // mpv can take seconds to answer while it opens a video; ask off the UI thread.
                 let state = match socket {
                     Some(socket) => blocking::unblock(move || { player::query(&socket) }).await,
                     None => None,
                 };
-                if this.update_in(cx, |this, window, cx| this.tick(state, window, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| {
+                    if generation == this.player_generation {
+                        this.tick(state, window, cx);
+                    }
+                }).is_err() {
                     break;
                 }
             }
@@ -434,6 +459,14 @@ impl GpuTube {
             settings,
             dragging: None,
             drag_from: (0., 0.),
+            video_swipe_start: None,
+            video_swipe_active: false,
+            video_click_count: 1,
+            video_touch_swipe: SwipeMotion::default(),
+            mini_touch_swipe: SwipeMotion::default(),
+            mini_swipe_start: None,
+            mini_swipe_active: false,
+            compact_transition: None,
             continue_scroll: UniformListScrollHandle::new(),
             tab,
             subs: Browser::new(),
@@ -444,6 +477,8 @@ impl GpuTube {
             yt_history_asked: None,
             playlists: Browser::new(),
             recs: Load::Idle,
+            home: Load::Idle,
+            shorts_feed: Load::Idle,
             watch_later: Load::Idle,
             description: Load::Idle,
             description_for: None,
@@ -479,6 +514,8 @@ impl GpuTube {
             left_collapsed: false,
             right_collapsed: false,
             compact: false,
+            controls_since: None,
+            controls_tap: 0,
             compact_watch: false,
             compact_w: 0.,
             compact_h: 0.,
@@ -508,6 +545,8 @@ impl GpuTube {
             menu_lists: None,
             menu_hovered: false,
             pip: false,
+            pip_resume: None,
+            player_generation: 0,
             casting: None,
             quit_prompt: false,
             searching: false,
@@ -715,8 +754,19 @@ impl GpuTube {
             self.player.bind_mouse();
         }
         if self.pip && !self.player.alive() {
-            // The PiP window was closed: next video plays in the app again.
+            // Closing the PiP window returns the current video to the embedded player.
             self.pip = false;
+            if self.casting.is_none() {
+                if let Some(video) = self.current.clone() {
+                    let (position, paused) = self.window_resume(&video);
+                    self.link_start = Some(position);
+                    self.start(video, paused);
+                    self.state = None;
+                    self.sync_embed();
+                    cx.notify();
+                    return;
+                }
+            }
             cx.notify();
         }
         if let Some(action) = state.as_ref().map(|s| s.action.clone()).filter(|a| !a.is_empty()) {
@@ -729,7 +779,11 @@ impl GpuTube {
                     }
                 }
                 "speed" => self.cycle_speed(cx),
-                "pip" => self.toggle_pip(cx),
+                "pip" => {
+                    self.toggle_pip(cx);
+                    // This poll belongs to the player that was just replaced.
+                    return;
+                }
                 "subtitles" => self.toggle_subtitles(cx),
                 a if a.starts_with("menu") && !self.fullscreen => {
                     if let Some(at) = player::menu_position(a) {
@@ -746,6 +800,9 @@ impl GpuTube {
         }
         let state = state.filter(|s| !s.idle && !self.loading);
         if let (Some(s), Some(v), true) = (&state, &self.current, self.casting.is_none()) {
+            if s.playing && s.path == self.media_path(v) {
+                self.pip_resume = Some((v.id.clone(), s.position, s.paused));
+            }
             // Finished videos restart from the beginning next time, and show as watched.
             let finished = s.duration > 0. && s.position > s.duration - 15.;
             let pos = if finished { 0. } else { s.position };
@@ -797,7 +854,7 @@ impl GpuTube {
         }
         let changed = was_loading != self.loading
             || match (&state, &self.state) {
-                (Some(a), Some(b)) => a.position as u64 != b.position as u64 || a.paused != b.paused,
+                (Some(a), Some(b)) => a.position as u64 != b.position as u64 || a.paused != b.paused || a.muted != b.muted || a.sub_on != b.sub_on,
                 (a, b) => a.is_some() != b.is_some(),
             };
         // A seek the bar showed ahead of mpv is over (or failed): follow mpv again.

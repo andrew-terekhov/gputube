@@ -468,7 +468,7 @@ impl GpuTube {
         if posted.is_none() {
             self.ensure_posted(video.id.clone(), cx);
         }
-        let meta = [video.channel.clone(), views, video.duration.map(fmt_duration)]
+        let meta = [video.channel.clone(), views, video.duration.filter(|_| !self.compact).map(fmt_duration)]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -563,7 +563,7 @@ impl GpuTube {
     /// picture's size. Landscape: as wide as a third of the window.
     fn card_size(&self) -> (bool, f32, f32) {
         let wide = self.compact_w > self.compact_h;
-        let tw = if wide { (self.compact_w / 3.).min(320.) } else { self.compact_w - 24. }.max(100.).round();
+        let tw = if wide { (self.compact_w / 3.).min(320.) } else { self.compact_w }.max(100.).round();
         (wide, tw, (tw * 9. / 16.).round())
     }
 
@@ -590,7 +590,22 @@ impl GpuTube {
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
         let (wide, tw, th) = self.card_size();
-        let thumb = self.video_thumb(&video, tw, th, px(8.), cx);
+        let thumb = self.video_thumb(&video, tw, th, px(if wide { 8. } else { 0. }), cx);
+        let avatar = channel_group(&video).filter(|_| !wide).map(|group| {
+            let url = self.subs.groups.items().iter().find(|g| g.id == group.id).and_then(|g| g.thumb.clone());
+            let portrait = if url.is_some() {
+                self.thumb_el(&group.id, url, 36., 36., px(18.), cx)
+            } else {
+                div().size(px(36.)).rounded_full().bg(themed(HOVER)).flex().items_center().justify_center()
+                    .child(group.title.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element()
+            };
+            div().id("card-channel").flex_none().p_1().child(portrait)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.searching = false;
+                    this.show_channel(group.clone(), cx);
+                }))
+        });
         let (title, _) = self.shown_title(&video, cx);
         let (menu_video, menu_queue) = (video.clone(), queue.clone());
         div()
@@ -598,8 +613,7 @@ impl GpuTube {
             .w_full()
             .h(px(self.card_h()))
             .overflow_hidden()
-            .px_3()
-            .pt_2()
+            .when(wide, |d| d.px_3().pt_2())
             .flex()
             .when(!wide, |d| d.flex_col())
             .gap_2()
@@ -612,6 +626,10 @@ impl GpuTube {
                     .relative()
                     .flex_none()
                     .child(thumb)
+                    .when_some(video.duration.filter(|_| !video.live), |d, duration| {
+                        d.child(div().absolute().bottom(px(6.)).right(px(6.)).rounded_md().px_1()
+                            .bg(gpui::black()).text_color(themed(ON_ACCENT)).text_xs().child(fmt_duration(duration)))
+                    })
                     .when_some(progress.filter(|_| !video.live), |d, p| {
                         d.child(div().absolute().bottom_0().left_0().h(px(4.)).w(px(tw * p)).bg(themed(ACCENT)))
                     })
@@ -623,6 +641,8 @@ impl GpuTube {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
+                    .when(!wide, |d| d.pl_2())
+                    .children(avatar)
                     .child(
                         div()
                             .flex_1()
@@ -631,7 +651,7 @@ impl GpuTube {
                             .flex_col()
                             .gap(px(2.))
                             .line_height(relative(1.25))
-                            .child(div().text_color(themed(TEXT)).line_clamp(2).child(title))
+                            .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(themed(TEXT)).line_clamp(2).child(title))
                             .child(div().text_xs().text_color(themed(MUTED)).truncate().child(meta))
                             .when(!dates.is_empty(), |d| d.child(div().text_xs().text_color(themed(MUTED)).truncate().child(dates))),
                     )
@@ -639,9 +659,9 @@ impl GpuTube {
                         div()
                             .id("row-more")
                             .flex_none()
-                            .p_2()
+                            .p(px(12.))
                             .rounded_md()
-                            .child(svg().path(icons::path("more")).size(px(18.)).text_color(themed(MUTED)))
+                            .child(svg().path(icons::path("more")).size(px(20.)).text_color(themed(MUTED)))
                             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_video_menu(menu_video.clone(), Some(menu_queue.clone()), ev.position(), window, cx);
@@ -758,6 +778,54 @@ impl GpuTube {
         }
     }
 
+    /// Insert one virtualized shelf in the feed, so it scrolls offscreen with the videos.
+    fn recommendation_list(&mut self, id: &'static str, videos: &[Video], left: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
+        if !self.compact || !self.settings.shorts || !videos.iter().any(|v| v.short) {
+            return self.video_list(id, videos, left, cx);
+        }
+        let (shorts, regular): (Vec<_>, Vec<_>) = self.wanted(videos.to_vec()).into_iter().partition(|v| v.short);
+        let regular: Arc<[Video]> = regular.into();
+        let shorts: Arc<[Video]> = shorts.into();
+        let watched = self.watched_ids();
+        let shelf = regular.len().min(1);
+        uniform_list(id, regular.len() + usize::from(!shorts.is_empty()), cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            range.map(|row| {
+                if row == shelf && !shorts.is_empty() {
+                    return this.shorts_shelf(&shorts, cx);
+                }
+                let i = row - usize::from(row > shelf && !shorts.is_empty());
+                let selected = left.is_some_and(|o| this.vim_selected(o + i));
+                this.video_row(i, regular[i].clone(), regular.clone(), watched.contains(&regular[i].id),
+                    false, selected, None, false, cx).into_any_element()
+            }).collect()
+        })).when(left.is_some(), |l| l.track_scroll(self.vim_scroll.clone())).flex_1().into_any_element()
+    }
+
+    fn shorts_shelf(&mut self, shorts: &Arc<[Video]>, cx: &mut Context<Self>) -> AnyElement {
+        let row_height = self.card_h();
+        let titles = row_height > 215.;
+        let height = (row_height - if titles { 90. } else { 42. }).max(50.);
+        let width = (height * 0.62).round();
+        let mut cards = div().id("recommendation-shorts-scroll").flex().gap_2().px_2().overflow_x_scroll();
+        for (index, video) in shorts.iter().take(12).cloned().enumerate() {
+            let thumb = self.video_thumb(&video, width, height, px(10.), cx);
+            let queue = shorts.clone();
+            cards = cards.child(div().id(("recommendation-short", index)).flex_none().w(px(width)).cursor_pointer()
+                .child(thumb)
+                .when(titles, |d| d.child(div().pt_1().text_sm().line_clamp(2).child(video.title.clone())))
+                .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| {
+                    this.play(video.clone(), Some(queue.clone()), cx);
+                    this.compact_page(true);
+                    cx.notify();
+                }));
+        }
+        div().h(px(row_height)).overflow_hidden()
+            .child(div().flex().items_center().h(px(36.)).gap_1().px_3()
+                .child(svg().path(icons::path("shorts")).size(px(22.)).text_color(themed(ACCENT)))
+                .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Shorts")))
+            .child(cards).into_any_element()
+    }
+
     /// The anonymous video list: the left column's home and the Recommendations pane
     /// while logged out.
     pub(crate) fn render_anon(&mut self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
@@ -769,11 +837,58 @@ impl GpuTube {
             _ => return skeleton(Rows::Videos),
         }
         let videos = self.anon.items().to_vec();
-        self.video_list(id, &videos, Some(0), cx)
+        self.recommendation_list(id, &videos, (id == "home").then_some(0), cx)
+    }
+
+    /// Crop the widescreen thumbnail around the vertical video. Keep the queue in reading order.
+    fn shorts_grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        let videos: Arc<[Video]> = self.wanted(self.shorts_feed.items().to_vec()).into();
+        let columns = (self.compact_w / 160.).floor().clamp(2., 5.) as usize;
+        let width = ((self.compact_w - 8.) / columns as f32).floor() - 8.;
+        let height = (width * 1.55).round();
+        uniform_list("shorts-grid", videos.len().div_ceil(columns), cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            range.map(|row| {
+                let mut line = div().flex().pl_2().gap_2().h(px(height + 68.));
+                for index in row * columns..((row + 1) * columns).min(videos.len()) {
+                    let video = videos[index].clone();
+                    let queue = videos.clone();
+                    let menu = video.clone();
+                    let menu_queue = queue.clone();
+                    let thumb = this.video_thumb(&video, width, height, px(10.), cx);
+                    let (title, _) = this.shown_title(&video, cx);
+                    line = line.child(div().id(("short", index)).w(px(width)).cursor_pointer()
+                        .child(thumb)
+                        .child(div().flex().items_center().pt_1()
+                            .child(div().flex_1().min_w_0().text_sm().line_clamp(2).child(title))
+                            .child(div().id("short-menu").flex_none().p(px(12.))
+                                .child(svg().path(icons::path("more")).size(px(20.)).text_color(themed(TEXT)))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_video_menu(menu.clone(), Some(menu_queue.clone()), ev.position(), window, cx);
+                                }))))
+                        .on_click_hinted(&this.hint_reg(), cx, move |this, _, _, cx| {
+                            this.play(video.clone(), Some(queue.clone()), cx);
+                            this.compact_page(true);
+                            cx.notify();
+                        }));
+                }
+                line
+            }).collect()
+        })).flex_1().into_any_element()
     }
 
     pub(crate) fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
+            Tab::Home if !self.cfg.has_auth() => return self.render_anon("home", cx),
+            Tab::Home => return match self.placeholder(&self.home, "No recommendations.", Rows::Videos) {
+                Some(p) => p,
+                None => self.recommendation_list("home", &self.home.items().to_vec(), Some(0), cx),
+            },
+            Tab::Shorts => return match self.placeholder(&self.shorts_feed, "No Shorts.", Rows::Videos) {
+                Some(p) => p,
+                None if self.compact => self.shorts_grid(cx),
+                None => self.video_list("shorts-feed", &self.shorts_feed.items().to_vec(), Some(0), cx),
+            },
             Tab::History => {
                 let body = self.render_history(cx);
                 return div()
@@ -1248,6 +1363,6 @@ impl GpuTube {
         }
         let current = self.current.as_ref().map(|c| c.id.clone());
         let v: Vec<Video> = self.recs.items().iter().filter(|r| Some(&r.id) != current.as_ref()).cloned().collect();
-        self.video_list("recs", &v, None, cx)
+        self.recommendation_list("recs", &v, None, cx)
     }
 }

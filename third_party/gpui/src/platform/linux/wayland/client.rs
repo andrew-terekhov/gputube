@@ -1379,6 +1379,11 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 let position = point(px(x as f32), px(y as f32));
                 let mut delta = point(position.x - touch.position.x, position.y - touch.position.y);
                 touch.position = position;
+                // GPUTUBE: Keep touch scroll routed to the element where the finger went down. If this
+                // followed the finger, a quick swipe would leave a short control (such as the
+                // mini-player bar) before it had received enough deltas to recognize the swipe.
+                let scroll_origin = touch.start;
+                let phase = if touch.scrolling { TouchPhase::Moved } else { TouchPhase::Started };
                 touch.samples.push_back((time, position));
                 while touch
                     .samples
@@ -1405,10 +1410,10 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 let window = touch.window.clone();
                 drop(state);
                 window.handle_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
-                    position,
+                    position: scroll_origin,
                     delta: ScrollDelta::Pixels(delta),
                     modifiers,
-                    touch_phase: TouchPhase::Moved,
+                    touch_phase: phase,
                 }));
             }
             wl_touch::Event::Up { time, id, .. } => {
@@ -1429,7 +1434,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                                 f32::from(p1.x - p0.x) / span,
                                 f32::from(p1.y - p0.y) / span,
                             );
-                            start_fling(&mut state, touch.window, touch.position, velocity);
+                            start_fling(&mut state, touch.window, touch.start, velocity);
                         }
                     }
                 } else if !touch.long_pressed {

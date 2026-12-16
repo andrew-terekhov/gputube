@@ -2360,6 +2360,8 @@ dependencies = [
  "native-tls",
  "notify-rust",
  "raw-window-handle",
+ "resvg",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha1_smol",

@@ -85,7 +85,7 @@ pub struct Player {
     /// Volume (0-100) for the next mpv start; a running mpv is changed with `set_volume`.
     volume: f32,
     /// The hover bar works for a touchscreen (see controls.lua and `set_touch`).
-    touch: bool,
+    touch_scale: f32,
 }
 
 impl Player {
@@ -93,7 +93,7 @@ impl Player {
         let dir = paths::runtime_dir();
         // Sockets of gputube instances that were killed (and so never cleaned up after themselves).
         ipc::remove_stale_sockets(&dir, "gputube-mpv-");
-        Self { socket: ipc::mpv_path(&dir, std::process::id()), child: None, host: None, inproc: false, inline: None, options: Vec::new(), bound: false, volume, touch: false }
+        Self { socket: ipc::mpv_path(&dir, std::process::id()), child: None, host: None, inproc: false, inline: None, options: Vec::new(), bound: false, volume, touch_scale: 0. }
     }
 
     pub fn alive(&mut self) -> bool {
@@ -331,7 +331,7 @@ impl Player {
                 && self
                     .command(json!(["keybind", "MBTN_RIGHT", "expand-properties set user-data/gputube/action \"menu ${mouse-pos}\""]))
                     .is_ok()
-                && self.command(json!(["set", "user-data/gputube/touch", if self.touch { "yes" } else { "no" }])).is_ok()
+                && self.command(json!(["set", "user-data/gputube/touch", self.touch_scale.to_string()])).is_ok()
                 && [("UP", 5), ("=", 5), ("+", 5), ("DOWN", -5), ("-", -5)]
                     .iter()
                     .all(|(key, step)| self.command(json!(["keybind", key, format!("add volume {step}")])).is_ok());
@@ -339,9 +339,11 @@ impl Player {
     }
 
     /// Make the hover bar work for a touchscreen (taps show it) or a pointer (hovering does).
-    pub fn set_touch(&mut self, on: bool) {
-        self.touch = on;
-        let _ = self.command(json!(["set", "user-data/gputube/touch", if on { "yes" } else { "no" }]));
+    pub fn set_touch(&mut self, scale: f32) {
+        if self.touch_scale != scale {
+            self.touch_scale = scale;
+            let _ = self.command(json!(["set", "user-data/gputube/touch", scale.to_string()]));
+        }
     }
 
     /// Reset the hover bar's request after acting on it.
