@@ -1,9 +1,5 @@
-//! The compact (phone) layout's own pieces: the tab bar at the bottom, the bar of the playing
-//! video over it, and the slim header of the list page.
+//! Navigation and the floating player in the compact layout.
 use super::*;
-
-/// Height of the bottom tab bar and of the playing bar.
-const NAV_H: f32 = 56.;
 
 impl GpuTube {
     /// The feed header or personal section switcher.
@@ -73,12 +69,12 @@ impl GpuTube {
                 .child(div().text_size(px(10.)).text_color(color).truncate().child(label))
         };
         let tabs = self.tab_list();
-        let home = item("nav-home".into(), "home", "Home", !self.compact_watch && (self.tab == Tab::Home || (!self.cfg.has_auth() && self.tab == Tab::Subscriptions)))
+        let home = item("nav-home".into(), "home", "Home", self.shorts.is_none() && !self.compact_watch && (self.tab == Tab::Home || (!self.cfg.has_auth() && self.tab == Tab::Subscriptions)))
             .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.select_tab(Tab::Home, cx));
-        let shorts = self.settings.shorts.then(|| item("nav-shorts".into(), "shorts", "Shorts", !self.compact_watch && self.tab == Tab::Shorts)
+        let shorts = self.settings.shorts.then(|| item("nav-shorts".into(), "shorts", "Shorts", self.shorts.is_some() || (!self.compact_watch && self.tab == Tab::Shorts))
             .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| this.select_tab(Tab::Shorts, cx)));
         let feed = (self.cfg.has_auth() && tabs.contains(&Tab::Subscriptions)).then(|| {
-            item("nav-feed".into(), "subscriptions", if self.compact_watch { "Subs" } else { "Subscriptions" }, !self.compact_watch && self.tab == Tab::Subscriptions)
+            item("nav-feed".into(), "subscriptions", if self.compact_watch { "Subs" } else { "Subscriptions" }, self.shorts.is_none() && !self.compact_watch && self.tab == Tab::Subscriptions)
                 .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
                     this.subs.open = None;
                     this.select_tab(Tab::Subscriptions, cx);
@@ -90,7 +86,7 @@ impl GpuTube {
         };
         let search = item("nav-search".into(), "search", "Search", !self.compact_watch && self.tab == Tab::Search)
             .on_click_hinted(&self.hint_reg(), cx, |this, _, window, cx| this.open_search(window, cx));
-        let collapse = self.compact_watch.then(|| {
+        let collapse = (self.compact_watch && self.shorts.is_none()).then(|| {
             item("nav-collapse".into(), "collapse", "Minimize", true)
                 .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
                     this.compact_page(false);
@@ -100,7 +96,7 @@ impl GpuTube {
         div()
             .flex()
             .flex_none()
-            .h(px(NAV_H))
+            .h(px(COMPACT_NAV_H))
             .border_t_1()
             .border_color(themed(BORDER))
             .bg(themed(PANEL))
@@ -108,84 +104,124 @@ impl GpuTube {
             .children(shorts)
             .children(feed)
             .child(search)
-            .child(item("nav-you".into(), "you", "You", personal && !self.compact_watch)
+            .child(item("nav-you".into(), "you", "You", personal && self.shorts.is_none() && !self.compact_watch)
                 .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| this.select_tab(you, cx)))
             .children(collapse)
     }
 
-    /// On the list page while a video is open: its picture, title and a play / pause button.
-    /// A tap opens the player page.
-    pub(crate) fn render_mini_player(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        // Keep the source thumbnail visible for the first frame when expanding. The native video
-        // surface is held until its animation canvas places it at this same position.
-        let transition_source = self.compact_watch
-            && self.compact_transition.is_some_and(|t| t.from.w < 100.);
-        let video = self.current.clone().filter(|_| !self.compact_watch || transition_source)?;
-        let (paused, pos, dur) = match &self.casting {
-            Some(cast) => cast.status.as_ref().map(|s| (s.paused, s.position, s.duration)),
-            None => self.state.as_ref().map(|s| (s.paused, s.position, s.duration)),
-        }.unwrap_or((true, 0., 0.));
-        let thumb = self.video_thumb(&video, 71., 40., px(4.), cx);
-        let (title, _) = self.shown_title(&video, cx);
+    pub(super) fn render_compact_video(
+        &mut self,
+        rect: CompactVideoRect,
+        progress: f32,
+        moving: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<gpui::Div>> {
+        let video = self.current.clone()?;
+        let paused = match &self.casting {
+            Some(cast) => cast.status.as_ref().is_none_or(|s| s.paused),
+            None => self.state.as_ref().is_none_or(|s| s.paused),
+        };
+        let thumb = self.video_thumb(&video, rect.w, rect.h, px(0.), cx);
+        let visible = self.embed_content_allowed()
+            && self.channel_menu.is_none()
+            && self.playlist_menu.is_none()
+            && self.video_menu.is_none()
+            && self.hints.is_none()
+            && !self.quit_prompt;
+        let mini = !moving && !self.compact_watch;
+        let show_controls = mini || progress > 0.6;
+        let hints = self.hint_reg();
+        let icon = |name| svg().path(icons::path(name)).size(px(20.)).text_color(themed(TEXT));
+        let controls = div()
+            .flex()
+            .h(px(MINI_CONTROL_H))
+            .bg(themed(PANEL))
+            .opacity(((progress - 0.6) / 0.4).clamp(0., 1.))
+            .child(div().id("mini-pause").flex_1().h_full().flex().items_center().justify_center()
+                .tooltip(tip(if paused { "Play" } else { "Pause" }))
+                .child(icon(if paused { "play" } else { "pause" }))
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    this.start_player_touch(PlayerGestureTarget::MiniPause, event, window, cx);
+                }))
+                .when(mini, |d| d.on_click_hinted(&hints, cx, |this, _, _, cx| this.pause_toggle(cx))))
+            .child(div().id("mini-close").flex_1().h_full().flex().items_center().justify_center()
+                .tooltip(tip("Close player"))
+                .child(icon("close"))
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    this.start_player_touch(PlayerGestureTarget::MiniClose, event, window, cx);
+                }))
+                .when(mini, |d| d.on_click_hinted(&hints, cx, |this, _, _, cx| this.close_mini_player(cx))));
+        let surface = div()
+            .id("mini-video")
+            .relative()
+            .w_full()
+            .h(px(rect.h))
+            .bg(gpui::black())
+            .child(thumb)
+            .children(self.embed.clone().map(|embed| Self::embedded_video_canvas(embed, Some(visible))))
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, window, cx| {
+                this.start_player_touch(PlayerGestureTarget::Mini, event, window, cx);
+            }))
+            .when(mini, |d| d.on_click_hinted(&hints, cx, |this, _, _, cx| {
+                this.compact_page(true);
+                cx.notify();
+            }));
         Some(
-            div().relative().flex_none().child(
-                div()
-                    .id("mini-player")
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .h(px(NAV_H))
-                    .px_3()
-                    .border_t_1()
-                    .border_color(themed(BORDER))
-                    .bg(themed(PANEL))
-                    .cursor_pointer()
-                    .child(thumb)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().text_color(themed(TEXT)).truncate().child(title))
-                            .children(video.channel.clone().map(|c| div().text_xs().text_color(themed(MUTED)).truncate().child(c))),
-                    )
-                    .child(
-                        div()
-                            .id("mini-pause")
-                            .flex_none()
-                            .p(px(12.))
-                            .rounded_md()
-                            .child(svg().path(icons::path(if paused { "play" } else { "pause" })).size(px(22.)).text_color(themed(TEXT)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.pause_toggle(cx);
-                            })),
-                    )
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
-                        this.mini_swipe_start = Some(ev.position);
-                        this.mini_swipe_active = false;
-                    }))
-                    .on_click_hinted(&self.hint_reg(), cx, |this, _, _, cx| {
-                        this.compact_page(true);
-                        cx.notify();
-                    })
-                    .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
-                        if !ev.delta.precise() { return; }
-                        if matches!(ev.touch_phase, gpui::TouchPhase::Started) {
-                            this.mini_touch_swipe = SwipeMotion::default();
-                        }
-                        let dy = f32::from(ev.delta.pixel_delta(px(1.)).y);
-                        if dy >= 0. { return; }
+            div()
+                .id("compact-video")
+                .absolute()
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.w))
+                .rounded_md()
+                .overflow_hidden()
+                .occlude()
+                .cursor_pointer()
+                .child(surface)
+                .when(show_controls, |d| d.child(controls))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.begin_player_gesture(Self::compact_overlay_target(rect, show_controls, ev.position), ev.position, ev.click_count);
                         cx.stop_propagation();
-                        if this.mini_touch_swipe.push(dy, -1., 20.) {
-                            this.compact_page(true);
-                            cx.notify();
-                        }
-                    })),
-            ).when(!video.live && dur > 0., |d| d.child(
-                div().absolute().bottom_0().left_0().h(px(2.)).bg(themed(ACCENT))
-                    .w(relative((pos / dur).clamp(0., 1.) as f32)))),
+                    }),
+                ),
         )
+    }
+
+    pub(super) fn compact_overlay_target(
+        rect: CompactVideoRect,
+        controls: bool,
+        position: gpui::Point<Pixels>,
+    ) -> PlayerGestureTarget {
+        let x = f32::from(position.x) - rect.x;
+        let y = f32::from(position.y) - rect.y;
+        let height = rect.h + if controls { MINI_CONTROL_H } else { 0. };
+        if x < 0. || x >= rect.w || y < 0. || y >= height {
+            PlayerGestureTarget::Blocked
+        } else if controls && y >= rect.h {
+            if x < rect.w * 0.5 { PlayerGestureTarget::MiniPause } else { PlayerGestureTarget::MiniClose }
+        } else {
+            PlayerGestureTarget::Mini
+        }
+    }
+
+    pub(super) fn close_mini_player(&mut self, cx: &mut Context<Self>) {
+        if self.casting.is_some() {
+            self.stop_cast(cx);
+        }
+        self.history.save();
+        self.player_generation = self.player_generation.wrapping_add(1);
+        self.player.stop();
+        self.current = None;
+        self.state = None;
+        self.loading = false;
+        self.ended = None;
+        self.seek_target = None;
+        self.pip = false;
+        self.pip_resume = None;
+        self.controls_since = None;
+        self.compact_page(false);
+        cx.notify();
     }
 }

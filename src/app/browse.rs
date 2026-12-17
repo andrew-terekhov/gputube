@@ -1,4 +1,17 @@
 use super::*;
+use std::collections::VecDeque;
+
+const SHORTS_METADATA_BATCH: usize = 4;
+const SHORTS_NEXT_PAGE_REMAINING: usize = 3;
+
+#[derive(Default)]
+pub(super) struct ShortsFeedLoad {
+    next: Option<yt::ShortsCursor>,
+    seen_tokens: HashSet<String>,
+    empty_pages: usize,
+    retry_after: Option<Instant>,
+    metadata: VecDeque<String>,
+}
 
 impl GpuTube {
     /// Stream a yt-dlp listing into `slot` in the background. New entries appear as they arrive,
@@ -130,10 +143,10 @@ impl GpuTube {
                     g.sort_by_key(|g| g.title.to_lowercase());
                 }
             }
-            "history" if self.current.is_none() => self.current = self.yt_history.items().iter().find(|v| !v.short).cloned(),
+            "history" if self.current.is_none() && self.shorts.is_none() => self.current = self.yt_history.items().iter().find(|v| !v.short).cloned(),
             // Logged out: a random video waits in the player (not playing), like the last
             // watched one does with a login.
-            "anon" if self.current.is_none() && !self.cfg.has_auth() => {
+            "anon" if self.current.is_none() && self.shorts.is_none() && !self.cfg.has_auth() => {
                 let pool: Vec<&Video> = self.anon.items().iter().filter(|v| !v.short).collect();
                 let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as usize);
                 self.current = (!pool.is_empty()).then(|| pool[nanos % pool.len()].clone());
@@ -156,6 +169,152 @@ impl GpuTube {
         }
     }
 
+    pub(crate) fn load_shorts_feed(&mut self, cx: &mut Context<Self>) {
+        match self.shorts_feed {
+            Load::Idle | Load::Failed(_) => {
+                let cursor = self.shorts_feed_load.next.clone();
+                self.fetch_shorts_page(cursor, cx);
+            }
+            Load::Ready(_) => self.ensure_shorts_continuation(cx),
+            Load::Loading(_) => {}
+        }
+    }
+
+    pub(crate) fn ensure_shorts_continuation(&mut self, cx: &mut Context<Self>) {
+        self.load_shorts_metadata(cx);
+        if matches!(self.shorts_feed, Load::Idle) {
+            self.load_shorts_feed(cx);
+        } else if matches!(self.shorts_feed, Load::Ready(_))
+            && self.shorts.is_some()
+            && self.shorts_feed_remaining().unwrap_or(0) <= SHORTS_NEXT_PAGE_REMAINING
+            && self.shorts_feed_load.retry_after.is_none_or(|at| Instant::now() >= at)
+            && let Some(cursor) = self.shorts_feed_load.next.clone()
+        {
+            self.fetch_shorts_page(Some(cursor), cx);
+        }
+    }
+
+    fn fetch_shorts_page(&mut self, cursor: Option<yt::ShortsCursor>, cx: &mut Context<Self>) {
+        let old = match std::mem::replace(&mut self.shorts_feed, Load::Idle) {
+            Load::Ready(videos) => videos,
+            _ => Vec::new(),
+        };
+        self.shorts_feed = Load::Loading(old);
+        let generation = *self.generations.entry("shorts-feed").or_default();
+        let cfg = self.cfg.clone();
+        let token = cursor.as_ref().map(|cursor| cursor.token.clone());
+        let task = blocking::unblock(move || match cursor {
+            Some(cursor) => yt::shorts_more(&cursor),
+            None => yt::shorts_start(&cfg),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generations.get("shorts-feed") != Some(&generation) {
+                    return;
+                }
+                let Load::Loading(mut videos) = std::mem::replace(&mut this.shorts_feed, Load::Idle) else {
+                    return;
+                };
+                match result {
+                    Ok(page) => {
+                        let queue = &mut this.shorts_feed_load;
+                        if let Some(token) = token {
+                            queue.seen_tokens.insert(token);
+                        }
+                        let previous = videos.len();
+                        let mut known: HashSet<_> = videos.iter().map(|video| video.id.clone()).collect();
+                        for video in page.videos {
+                            if !known.insert(video.id.clone()) {
+                                continue;
+                            }
+                            if video.title.is_empty() {
+                                queue.metadata.push_back(video.id.clone());
+                            }
+                            videos.push(video);
+                        }
+                        queue.empty_pages = if videos.len() == previous { queue.empty_pages + 1 } else { 0 };
+                        queue.next = page.next.filter(|cursor| {
+                            queue.empty_pages < 3 && !queue.seen_tokens.contains(&cursor.token)
+                        });
+                        queue.retry_after = None;
+                        this.shorts_feed = Load::Ready(videos);
+                    }
+                    Err(error) if videos.is_empty() => {
+                        this.login_failed(&error);
+                        this.shorts_feed = Load::Failed(error);
+                    }
+                    Err(error) => {
+                        this.login_failed(&error);
+                        if error == account::SIGNED_OUT {
+                            this.shorts_feed_load.next = None;
+                        }
+                        this.shorts_feed_load.retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        this.shorts_feed = Load::Ready(videos);
+                    }
+                }
+                this.update_shorts_feed(cx);
+                this.ensure_shorts_continuation(cx);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn load_shorts_metadata(&mut self, cx: &mut Context<Self>) {
+        let queue = &mut self.shorts_feed_load;
+        if self.shorts_metadata_worker.is_some() || queue.metadata.is_empty() || self.shorts.is_none() {
+            return;
+        }
+        let ids: Vec<_> = queue.metadata.iter().take(SHORTS_METADATA_BATCH).cloned().collect();
+        let count = ids.len();
+        let generation = *self.generations.entry("shorts-feed").or_default();
+        self.shorts_metadata_worker = Some(generation);
+        let task = blocking::unblock(move || yt::shorts_metadata(&ids));
+        cx.spawn(async move |this, cx| {
+            let metadata = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.shorts_metadata_worker != Some(generation) {
+                    return;
+                }
+                this.shorts_metadata_worker = None;
+                if this.generations.get("shorts-feed") == Some(&generation) {
+                    let metadata_queue = &mut this.shorts_feed_load.metadata;
+                    metadata_queue.drain(..count.min(metadata_queue.len()));
+                    if let Load::Ready(items) | Load::Loading(items) = &mut this.shorts_feed {
+                        for update in metadata {
+                            if let Some(video) = items.iter_mut().find(|video| video.id == update.id) {
+                                *video = update;
+                            }
+                        }
+                    }
+                    this.update_shorts_feed(cx);
+                    cx.notify();
+                }
+                this.load_shorts_metadata(cx);
+            });
+        }).detach();
+    }
+
+    /// Keep the queue and cursor for the next visit, invalidating both kinds of in-flight request.
+    pub(super) fn pause_shorts_feed(&mut self) {
+        let generation = self.generations.entry("shorts-feed").or_default();
+        *generation = generation.wrapping_add(1);
+        if let Load::Loading(videos) = &mut self.shorts_feed {
+            self.shorts_feed = if videos.is_empty() {
+                Load::Idle
+            } else {
+                Load::Ready(std::mem::take(videos))
+            };
+        }
+    }
+
+    pub(super) fn reset_shorts_feed(&mut self) {
+        self.pause_shorts_feed();
+        self.shorts_feed = Load::Idle;
+        self.shorts_feed_load = ShortsFeedLoad::default();
+    }
+
     /// The History tab shows local history when logged out, or when picked in Settings.
     pub(crate) fn history_local(&self) -> bool {
         !self.cfg.has_auth() || self.settings.history_local
@@ -171,7 +330,7 @@ impl GpuTube {
                     self.load_anon(cx);
                 }
             }
-            Tab::Shorts => self.fetch(cx, "shorts-feed", |s| &mut s.shorts_feed, None, yt::shorts_feed),
+            Tab::Shorts => self.load_shorts_feed(cx),
             Tab::Downloads => self.prune_library(),
             Tab::Search => self.run_search(cx),
             Tab::History if self.history_local() => {}
@@ -426,6 +585,7 @@ impl GpuTube {
 
     /// Enter search mode (/ or the search icon): full-width field, focused.
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_shorts(cx);
         self.left_collapsed = false;
         if !self.searching {
             self.prev_tab = if self.tab == Tab::Search { Tab::Subscriptions } else { self.tab };
@@ -538,6 +698,11 @@ impl GpuTube {
     }
 
     pub(crate) fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab == Tab::Shorts {
+            self.open_shorts_feed(cx);
+            return;
+        }
+        self.leave_shorts(cx);
         self.tab = tab;
         self.cycle_lower = false;
         self.left_collapsed = false;

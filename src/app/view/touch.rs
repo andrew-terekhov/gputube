@@ -74,16 +74,46 @@ impl Layout {
 }
 
 impl GpuTube {
-    /// Only advance inside a Shorts queue. A fling must not skip several clips.
-    pub(super) fn advance_short(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.compact_watch && !self.loading && self.current.as_ref().is_some_and(|v| v.short) {
-            if let Some(next) = self.neighbor(1).filter(|v| v.short) {
-                self.controls_since = None;
-                self.play(next, None, cx);
-                return true;
+    pub(super) fn video_gesture_target(&self, at: (i32, i32)) -> PlayerGestureTarget {
+        #[cfg(target_os = "linux")]
+        if self.controls_since.is_some() && self.settings.video_controls {
+            let bounds = self.embed.as_ref().and_then(|embed| match &*embed.borrow() {
+                Embed::Wayland(video) => video.controls_size(),
+                _ => None,
+            });
+            if let Some((w, h, scale)) = bounds {
+                let (x, y) = (at.0 as f32 / scale, at.1 as f32 / scale);
+                let layout = Layout::new(w, h, self.fullscreen, self.settings.subtitles_button);
+                if layout.hit(x, y).is_some() {
+                    return PlayerGestureTarget::Control;
+                }
+                if (y - layout.bottom).abs() <= 14. && w > 32. {
+                    return PlayerGestureTarget::Seek;
+                }
             }
         }
-        false
+        let _ = at;
+        PlayerGestureTarget::Video
+    }
+
+    pub(super) fn video_gesture_seek(&mut self, at: (i32, i32), cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            let bounds = self.embed.as_ref().and_then(|embed| match &*embed.borrow() {
+                Embed::Wayland(video) => video.controls_size(),
+                _ => None,
+            });
+            if let Some((w, _, scale)) = bounds.filter(|(w, _, _)| *w > 32.) {
+                if let Some(state) = self.state.as_ref().filter(|state| state.duration > 0.) {
+                    let x = at.0 as f32 / scale;
+                    let fraction = ((x - 16.) / (w - 32.)).clamp(0., 1.);
+                    self.controls_since = Some(Instant::now());
+                    self.seek_to(fraction as f64 * state.duration, cx);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (at, cx);
     }
 
     pub(super) fn video_tap(&mut self, at: (i32, i32), double: bool, cx: &mut Context<Self>) {

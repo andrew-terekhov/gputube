@@ -81,8 +81,12 @@ impl GpuTube {
 
     /// Show mpv's window only when it has something current to show and nothing covers it.
     pub(crate) fn sync_embed(&mut self) {
+        // The Shorts canvas owns its native surface while page previews are moving.
+        if self.shorts.is_some() {
+            return;
+        }
         let visible = self.embed_content_allowed()
-            && (!self.right_collapsed || self.compact_transition.is_some());
+            && (!self.right_collapsed || (self.compact && self.current.is_some()));
         if let Some(e) = &self.embed {
             e.borrow_mut().set_visible(visible);
         }
@@ -97,7 +101,7 @@ impl GpuTube {
             && !self.pip
             && !self.video_menu.as_ref().is_some_and(|m| m.2)
             && self.casting.is_none()
-            && !self.lower_full
+            && (!self.lower_full || self.shorts.is_some())
             // The connect screen is a GPUI overlay; a native child window would float above it.
             && !self.welcome_visible()
             // Audio only: keep showing the thumbnail.
@@ -107,6 +111,13 @@ impl GpuTube {
 
     /// Play `video`; `queue` is the list it was picked from (None keeps the current one).
     pub(crate) fn play(&mut self, video: Video, queue: Option<Arc<[Video]>>, cx: &mut Context<Self>) {
+        if video.short && self.settings.shorts && self.casting.is_none() {
+            if let Some(clips) = queue.as_ref() {
+                self.open_short(video, clips, cx);
+                return;
+            }
+        }
+        self.leave_shorts(cx);
         // The old video's text is gone; a selection over it means nothing now.
         self.text_sel = None;
         if let Some(queue) = queue {
@@ -156,19 +167,46 @@ impl GpuTube {
 
     /// Resolve a video in the background so playing it starts sooner (see backend/prefetch.rs).
     pub(crate) fn prefetch(&mut self, id: &str, cx: &mut Context<Self>) {
-        let recent = |t: &Instant| t.elapsed() < prefetch::TTL - Duration::from_secs(600);
-        if !self.settings.prefetch || self.current.as_ref().is_some_and(|c| c.id == id) || self.prefetching >= 2 || self.prefetched.get(id).is_some_and(recent) {
+        if self.shorts.is_none() {
+            self.prefetch_video(id, false, cx);
+        }
+    }
+
+    pub(crate) fn prefetch_next_short(&mut self, cx: &mut Context<Self>) {
+        if !self.shorts_prefetching {
+            if let Some(id) = self.shorts.as_ref().and_then(|session| session.at(1)).map(|video| video.id.clone()) {
+                self.prefetch_video(&id, true, cx);
+            }
+        }
+    }
+
+    fn prefetch_video(&mut self, id: &str, short: bool, cx: &mut Context<Self>) {
+        if !self.settings.prefetch || self.current.as_ref().is_some_and(|c| c.id == id) || self.prefetching >= 2 {
             return;
         }
-        self.prefetched.insert(id.to_string(), Instant::now());
+        let pick = short.then(|| self.settings.quality_override.get(id).copied()).flatten();
+        let format = player::format_at(&self.settings, pick);
+        let id = id.to_string();
+        let key = (id.clone(), format.clone());
+        if self.prefetched.get(&key).is_some_and(|time| time.elapsed() < prefetch::TTL - Duration::from_secs(600)) {
+            return;
+        }
+        self.prefetched.insert(key, Instant::now());
         self.prefetching += 1;
-        let (cfg, format, id) = (self.cfg.clone(), player::format(&self.settings), id.to_string());
+        self.shorts_prefetching |= short;
+        let cfg = self.cfg.clone();
         let task = blocking::unblock(move || prefetch::fetch(&cfg, &id, &format));
         cx.spawn(async move |this, cx| {
-            // A video whose lookup failed (members only, upcoming, removed…) isn't asked again
-            // until the entry expires: it would fail again, seconds each time, over and over.
+            // The shim caches public stream lookups. Completion can start the next lookup for the
+            // active session, but carries no video or queue state into it.
             let _ = task.await;
-            this.update(cx, |this, _| this.prefetching -= 1).ok();
+            this.update(cx, |this, cx| {
+                this.prefetching -= 1;
+                if short {
+                    this.shorts_prefetching = false;
+                }
+                this.prefetch_next_short(cx);
+            }).ok();
         })
         .detach();
     }

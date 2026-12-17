@@ -10,7 +10,7 @@
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Edges, Element, EntityId,
     FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
-    Overflow, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Style, StyleRefinement, Styled,
+    Overflow, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Style, StyleRefinement, Styled, TouchPhase,
     Window, point, px, size,
 };
 use collections::VecDeque;
@@ -1067,19 +1067,31 @@ impl Element for List {
         cx: &mut App,
     ) {
         let current_view = window.current_view();
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
-                item.element.paint(window, cx);
-            }
-        });
-
         let list_state = self.state.clone();
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+            if phase != DispatchPhase::Bubble || !hitbox_id.should_handle_scroll(window) {
+                return;
+            }
+            if event.touch_id.is_some() {
+                if !matches!(event.touch_phase, TouchPhase::Started) || event.delta.pixel_delta(px(20.)).y == px(0.) {
+                    return;
+                }
+                let state = list_state.clone();
+                let scroll = move |event: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
+                    if matches!(event.touch_phase, TouchPhase::Started | TouchPhase::Moved | TouchPhase::Momentum) {
+                        let mut state = state.0.borrow_mut();
+                        let top = state.logical_scroll_top();
+                        state.scroll(&top, height, event.delta.pixel_delta(px(20.)), current_view, window, cx);
+                    }
+                };
+                scroll(event, window, cx);
+                window.capture_touch_scroll(event, true, scroll);
+                cx.stop_propagation();
+            } else {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
@@ -1092,6 +1104,12 @@ impl Element for List {
                 )
             }
         });
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for item in &mut prepaint.layout.item_layouts {
+                item.element.paint(window, cx);
+            }
+        });
+
     }
 }
 

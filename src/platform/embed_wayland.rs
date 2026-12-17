@@ -174,6 +174,8 @@ struct View {
     w: i32,
     h: i32,
     visible: bool,
+    destination: (i32, i32),
+    visible_rows: Option<(i32, i32)>,
 }
 
 enum Msg {
@@ -242,6 +244,7 @@ pub struct WaylandVideo {
     /// Device pixels in the app's window, as `place` got them, and the scale it was given.
     rect: (i32, i32, u32, u32),
     scale: f32,
+    clip_y: Option<(i32, i32)>,
     wanted: bool,
     /// Hidden since the window changed size, until the next frame places it (see `resized`).
     held: bool,
@@ -297,15 +300,16 @@ impl WaylandVideo {
         let _ = conn.flush();
 
         let (tx, rx) = channel();
-        let host = Arc::new(Host { tx: tx.clone(), view: Mutex::new(View { w: 16, h: 9, visible: false }), alive: AtomicBool::new(false) });
+        let host = Arc::new(Host { tx: tx.clone(), view: Mutex::new(View { w: 16, h: 9, visible: false, destination: (16, 9), visible_rows: None }), alive: AtomicBool::new(false) });
         let owned = Owned { egl, window, surface: egl_surface, wl_display: display };
         let (thread_host, thread_child, thread_conn) = (host.clone(), child.clone(), conn.clone());
+        let thread_viewport = viewport.clone();
         let thread = std::thread::Builder::new()
             .name("video".into())
-            .spawn(move || render_loop(owned, rx, tx, thread_host, thread_child, thread_conn))
+            .spawn(move || render_loop(owned, rx, tx, thread_host, thread_child, thread_conn, thread_viewport))
             .map_err(|e| format!("video thread: {e}"))?;
         let overlay = Overlay::new(&globals, &qh, &conn, &compositor, &subcompositor, &child);
-        Ok(Self { conn, queue, state: State, child, sub, overlay, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., wanted: false, held: false, collapsed: false })
+        Ok(Self { conn, queue, state: State, child, sub, overlay, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., clip_y: None, wanted: false, held: false, collapsed: false })
     }
 
     pub fn controls(&mut self, svg: Option<String>) {
@@ -329,6 +333,21 @@ impl WaylandVideo {
     /// Position in device pixels relative to the app's window (the video area); `window` is the
     /// window's size in device pixels.
     pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32, window: (u32, u32)) {
+        self.place_inner((x, y, w, h), scale, window, None);
+    }
+
+    pub fn can_clip(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    /// Keep the full video buffer and show only the rows inside the page viewport.
+    pub fn place_clipped(&mut self, rect: (i32, i32, u32, u32), scale: f32, window: (u32, u32), clip_y: (i32, i32)) {
+        if self.can_clip() {
+            self.place_inner(rect, scale, window, Some(clip_y));
+        }
+    }
+
+    fn place_inner(&mut self, (x, y, w, h): (i32, i32, u32, u32), scale: f32, window: (u32, u32), clip_y: Option<(i32, i32)>) {
         // The video is opaque. Covering the whole window (fullscreen), it hides the window from the
         // compositor, which then stops sending it frame callbacks: gpui draws nothing more, not
         // even the frame that would make the video smaller again (leaving fullscreen, turning the
@@ -338,12 +357,13 @@ impl WaylandVideo {
         let h = if covers { h.saturating_sub(scale.max(1.).ceil() as u32 + 1) } else { h };
         let collapsed = w < 40 || h < 40;
         let rect = (x, y, w, h);
-        if rect == self.rect && scale == self.scale && collapsed == self.collapsed && !self.held {
+        if rect == self.rect && scale == self.scale && clip_y == self.clip_y && collapsed == self.collapsed && !self.held {
             return;
         }
         self.held = false;
         self.rect = rect;
         self.scale = scale;
+        self.clip_y = clip_y;
         self.collapsed = collapsed;
         self.apply();
     }
@@ -394,7 +414,11 @@ impl WaylandVideo {
         // one it is `bs` times the logical size (whole numbers only).
         let scale = self.scale.max(1.);
         let bs = self.buffer_scale();
-        let (lx, ly) = ((self.rect.0 as f32 / scale).round() as i32, (self.rect.1 as f32 / scale).round() as i32);
+        let top = self.rect.1;
+        let bottom = top + self.rect.3 as i32;
+        let (visible_top, visible_bottom) = self.clip_y.map_or((top, bottom), |(start, end)| (top.max(start), bottom.min(end)));
+        let visible_height = (visible_bottom - visible_top).max(0);
+        let (lx, ly) = ((self.rect.0 as f32 / scale).round() as i32, (visible_top as f32 / scale).round() as i32);
         let (lw, lh) = (((self.rect.2 as f32 / scale).round() as i32).max(1), ((self.rect.3 as f32 / scale).round() as i32).max(1));
         if debug() {
             eprintln!("wayland video: at {lx},{ly} {lw}x{lh}, scale {scale}, buffer scale {bs}, viewport {}, shown {}", self.viewport.is_some(), self.wanted && !self.collapsed && !self.held);
@@ -403,8 +427,7 @@ impl WaylandVideo {
         // window (the app's own frame).
         self.sub.set_position(lx, ly);
         let (bw, bh) = match &self.viewport {
-            Some(v) => {
-                v.set_destination(lw, lh);
+            Some(_) => {
                 self.child.set_buffer_scale(1);
                 (self.rect.2.max(1) as i32, self.rect.3.max(1) as i32)
             }
@@ -413,7 +436,14 @@ impl WaylandVideo {
                 (lw * bs, lh * bs)
             }
         };
-        let view = View { w: bw, h: bh, visible: self.wanted && !self.collapsed && !self.held };
+        let view = View {
+            w: bw,
+            h: bh,
+            visible: self.wanted && !self.collapsed && !self.held && visible_height > 0,
+            destination: (lw, ((visible_height as f32 / scale).round() as i32).max(1)),
+            visible_rows: (visible_height > 0 && (visible_top != top || visible_bottom != bottom))
+                .then_some((visible_top - top, visible_height)),
+        };
         let changed = std::mem::replace(&mut *self.host.view.lock().unwrap(), view) != view;
         if changed {
             let _ = self.host.tx.send(Msg::View);
@@ -456,7 +486,7 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
     let _ = tx.send(Msg::Update);
 }
 
-fn render_loop(owned: Owned, rx: Receiver<Msg>, tx: Sender<Msg>, host: Arc<Host>, child: WlSurface, conn: Connection) {
+fn render_loop(owned: Owned, rx: Receiver<Msg>, tx: Sender<Msg>, host: Arc<Host>, child: WlSurface, conn: Connection, viewport: Option<WpViewport>) {
     let Owned { egl, window, surface, wl_display } = owned;
     // SAFETY: the EGL objects are live and used on this thread only from here on.
     unsafe {
@@ -473,9 +503,10 @@ fn render_loop(owned: Owned, rx: Receiver<Msg>, tx: Sender<Msg>, host: Arc<Host>
     let mut playing: Option<Playing> = None;
     let mut size = (16, 9);
     let mut attached = false;
+    let mut viewport_geometry = None;
 
     // Draw a frame, or hide the surface when the video isn't to be seen.
-    let draw = |playing: &Option<Playing>, lib: &Option<LibMpv>, size: &mut (i32, i32), attached: &mut bool| {
+    let mut draw = |playing: &Option<Playing>, lib: &Option<LibMpv>, size: &mut (i32, i32), attached: &mut bool| {
         let view = *host.view.lock().unwrap();
         if !view.visible {
             if *attached {
@@ -485,6 +516,19 @@ fn render_loop(owned: Owned, rx: Receiver<Msg>, tx: Sender<Msg>, host: Arc<Host>
                 *attached = false;
             }
             return;
+        }
+        if let Some(viewport) = &viewport {
+            let geometry = (view.w, view.destination, view.visible_rows);
+            if viewport_geometry != Some(geometry) {
+                viewport.set_destination(view.destination.0, view.destination.1);
+                if let Some((top, height)) = view.visible_rows {
+                    viewport.set_source(0., f64::from(top), f64::from(view.w), f64::from(height));
+                } else {
+                    viewport.set_source(-1., -1., -1., -1.);
+                }
+                // The crop and the buffer it describes commit together at eglSwapBuffers.
+                viewport_geometry = Some(geometry);
+            }
         }
         // SAFETY: the EGL context is current on this thread; `window` and `surface` are live.
         unsafe {

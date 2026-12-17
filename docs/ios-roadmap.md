@@ -2,6 +2,8 @@
 
 See [research](research/youtube-ios.md) and [bench instructions](mobile.md).
 
+Next iteration — [жесты, плавающий плеер и лента Shorts](ios-gestures.md).
+
 1. Group personal tabs under You. Keep search and the primary feed one tap away. Give the player an explicit collapse action.
 2. Use full-width portrait previews, duration badges, channel identity, two title lines and a 44 px menu target. Preserve horizontal landscape rows.
 3. Align portrait playback with the feed. Center play/pause on the touch overlay and show progress on the mini-player.

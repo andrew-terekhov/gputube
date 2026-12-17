@@ -22,6 +22,11 @@ pub struct Account {
     pub from_kept: bool,
 }
 
+pub(crate) struct ReelPage {
+    pub(crate) ids: Vec<String>,
+    pub(crate) next: Option<String>,
+}
+
 /// The account the list fetches use (see `yt.rs`), so each doesn't export the browser's cookies
 /// again: the last one the app loaded, else a fresh load. Forgotten when the login changes.
 static SHARED: Mutex<Option<Arc<Account>>> = Mutex::new(None);
@@ -466,9 +471,8 @@ impl Account {
         self.paged("browse", first, limit, collect_videos, |v| &v.id, on)
     }
 
-    /// The Shorts tab requests a seedless item, then follows YouTube's sequence token.
-    /// Keep both calls on the same account. The sequence contains IDs without titles.
-    pub fn shorts_sequence(&self) -> Result<Vec<String>, String> {
+    /// Request a seedless Short and the cursor for the following items.
+    pub(crate) fn shorts_start(&self) -> Result<ReelPage, String> {
         let first = self.post("reel/reel_item_watch", json!({
             "params": "CAw%3D", "playerParams": "8AEBuAQMkAcC",
             "inputType": "REEL_WATCH_INPUT_TYPE_SEEDLESS",
@@ -477,20 +481,22 @@ impl Account {
         }))?;
         let mut ids = Vec::new();
         add_reel_id(&first["replacementEndpoint"], &mut ids);
-        let mut token = first["sequenceContinuation"].as_str().map(str::to_owned);
-        for _ in 0..2 {
-            let Some(t) = token.take() else { break };
-            let page = match self.post("reel/reel_watch_sequence", json!({"continuation": t})) {
-                Ok(page) => page,
-                Err(e) if e == SIGNED_OUT || ids.is_empty() => return Err(e),
-                Err(_) => break,
-            };
-            for entry in page["entries"].as_array().into_iter().flatten() {
-                add_reel_id(&entry["command"], &mut ids);
-            }
-            token = page["continuationEndpoint"]["continuationCommand"]["token"].as_str().map(str::to_owned);
+        let next = first["sequenceContinuation"].as_str().map(str::to_owned);
+        Ok(ReelPage { ids, next })
+    }
+
+    /// The next page of IDs for this account's Shorts sequence.
+    pub(crate) fn shorts_more(&self, token: &str) -> Result<ReelPage, String> {
+        let page = self.post("reel/reel_watch_sequence", json!({ "continuation": token }))?;
+        let mut ids = Vec::new();
+        for entry in page["entries"].as_array().into_iter().flatten() {
+            add_reel_id(&entry["command"], &mut ids);
         }
-        Ok(ids)
+        let next = page["continuationEndpoint"]["continuationCommand"]["token"]
+            .as_str()
+            .filter(|next| *next != token)
+            .map(str::to_owned);
+        Ok(ReelPage { ids, next })
     }
 
     /// Search results, page by page, until `limit`. `params` is the base64 protobuf of the UI's filters.

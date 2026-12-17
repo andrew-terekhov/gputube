@@ -12,8 +12,8 @@ use crate::{
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
     Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
-    SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
+    ScrollWheelEvent, SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement, TouchPhase,
     TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
     point, prelude::*, px, rems, size, transparent_black,
@@ -462,6 +462,29 @@ type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
+const CLICK_SLOP: f64 = 10.;
+
+pub(crate) fn gesture_debug() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("GPUTUBE_GESTURE_DEBUG").is_some())
+}
+
+type MouseMoveCapture = Box<dyn FnMut(&MouseMoveEvent, &mut App)>;
+type TouchScrollListener = Box<dyn Fn(&ScrollWheelEvent, &mut Window, &mut App)>;
+
+struct TouchRoute {
+    id: u64,
+    hover: FxHashSet<Rc<GlobalElementId>>,
+    scroll: FxHashSet<Rc<GlobalElementId>>,
+    tapping: bool,
+}
+
+struct TouchScrollCapture {
+    id: u64,
+    momentum: bool,
+    listener: TouchScrollListener,
+}
+
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
@@ -533,6 +556,7 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+    element_id: Rc<GlobalElementId>,
 }
 
 impl Hitbox {
@@ -852,6 +876,11 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    mouse_press_origin: Option<Point<Pixels>>,
+    mouse_click_cancelled: bool,
+    mouse_move_capture: Option<MouseMoveCapture>,
+    touch_scroll_capture: Option<TouchScrollCapture>,
+    touch_route: Option<TouchRoute>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -1235,6 +1264,11 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
             mouse_position,
+            mouse_press_origin: None,
+            mouse_click_cancelled: false,
+            mouse_move_capture: None,
+            touch_scroll_capture: None,
+            touch_route: None,
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -3313,6 +3347,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            element_id: Rc::new(GlobalElementId(self.element_id_stack.clone())),
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
@@ -3576,6 +3611,158 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    /// True if the current or just-released left press moved far enough to cancel a click.
+    pub fn mouse_click_cancelled(&self) -> bool {
+        self.mouse_click_cancelled
+    }
+
+    pub(crate) fn capture_mouse_move(
+        &mut self,
+        listener: impl FnMut(&MouseMoveEvent, &mut App) + 'static,
+    ) {
+        self.mouse_move_capture = Some(Box::new(listener));
+    }
+
+    /// Keep a touchscreen scroll sequence with the handler that accepted its first movement.
+    ///
+    /// Call while handling `Started`. The current event must be handled by the caller.
+    /// The listener receives the rest of the sequence, including its end or cancellation,
+    /// even if the accepting element moves or leaves the rendered frame.
+    pub fn capture_touch_scroll(
+        &mut self,
+        event: &ScrollWheelEvent,
+        momentum: bool,
+        listener: impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static,
+    ) {
+        if let (Some(id), TouchPhase::Started) = (event.touch_id, event.touch_phase) {
+            if gesture_debug() {
+                eprintln!("gputube: touch {id} captured, momentum={momentum}");
+            }
+            self.touch_scroll_capture = Some(TouchScrollCapture {
+                id,
+                momentum,
+                listener: Box::new(listener),
+            });
+        }
+    }
+
+    fn dispatch_captured_touch_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut App) -> bool {
+        let Some(id) = event.touch_id else {
+            return false;
+        };
+        if matches!(event.touch_phase, TouchPhase::Started) {
+            self.touch_scroll_capture = None;
+            return false;
+        }
+        let Some(capture) = self.touch_scroll_capture.take_if(|capture| capture.id == id) else {
+            return false;
+        };
+
+        (capture.listener)(event, self, cx);
+        cx.stop_propagation();
+        match event.touch_phase {
+            TouchPhase::Ended if !capture.momentum => self.prevent_default(),
+            TouchPhase::Cancelled | TouchPhase::MomentumEnded => {}
+            _ => self.touch_scroll_capture = Some(capture),
+        }
+        true
+    }
+
+    fn touch_route_at(&self, id: u64, position: Point<Pixels>) -> TouchRoute {
+        let hit_test = self.rendered_frame.hit_test(position);
+        if gesture_debug() {
+            let target = self.rendered_frame.hitboxes.iter().rev()
+                .find(|hitbox| hit_test.ids.first() == Some(&hitbox.id));
+            eprintln!("gputube: touch {id} target={:?}", target.map(|h| &h.element_id));
+        }
+        let mut route = TouchRoute {
+            id,
+            hover: FxHashSet::default(),
+            scroll: FxHashSet::default(),
+            tapping: false,
+        };
+        for hitbox in &self.rendered_frame.hitboxes {
+            if let Some(index) = hit_test.ids.iter().position(|id| *id == hitbox.id) {
+                route.scroll.insert(hitbox.element_id.clone());
+                if index < hit_test.hover_hitbox_count {
+                    route.hover.insert(hitbox.element_id.clone());
+                }
+            }
+        }
+        route
+    }
+
+    fn update_touch_route(&mut self, scroll: &ScrollWheelEvent) -> bool {
+        let Some(id) = scroll.touch_id else {
+            return false;
+        };
+        match scroll.touch_phase {
+            TouchPhase::Pressed => {
+                self.touch_route = Some(self.touch_route_at(id, scroll.position));
+                true
+            }
+            TouchPhase::Tapped => {
+                if let Some(route) = &mut self.touch_route
+                    && route.id == id
+                {
+                    route.tapping = true;
+                } else {
+                    self.prevent_default();
+                }
+                true
+            }
+            TouchPhase::Cancelled | TouchPhase::Ended => {
+                self.touch_route.take_if(|route| route.id == id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn restrict_touch_hit_test(&self, event: &dyn Any, hit_test: &mut HitTest) {
+        let Some(route) = &self.touch_route else {
+            return;
+        };
+        if let Some(scroll) = event.downcast_ref::<ScrollWheelEvent>()
+            && scroll.touch_id == Some(route.id)
+            && matches!(scroll.touch_phase, TouchPhase::Started)
+        {
+            // The element may have moved during the hold before the first scroll.
+            hit_test.ids = self.rendered_frame.hitboxes.iter().rev()
+                .filter(|hitbox| route.scroll.contains(&hitbox.element_id))
+                .map(|hitbox| hitbox.id)
+                .collect();
+            hit_test.hover_hitbox_count = hit_test.ids.len();
+            return;
+        }
+        if !(route.tapping && (event.is::<crate::MouseDownEvent>() || event.is::<MouseUpEvent>())) {
+            return;
+        }
+
+        let mut hover_hitbox_count = 0;
+        let original_hover_count = hit_test.hover_hitbox_count;
+        let mut index = 0;
+        hit_test.ids.retain(|id| {
+            let keep = self.rendered_frame.hitboxes.iter().any(|hitbox| {
+                hitbox.id == *id && route.hover.contains(&hitbox.element_id)
+            });
+            if keep && index < original_hover_count {
+                hover_hitbox_count += 1;
+            }
+            index += 1;
+            keep
+        });
+        hit_test.hover_hitbox_count = hover_hitbox_count;
+    }
+
+    fn track_click_displacement(&mut self, position: Point<Pixels>) {
+        if let Some(origin) = self.mouse_press_origin
+            && (position - origin).magnitude() > CLICK_SLOP
+        {
+            self.mouse_click_cancelled = true;
+        }
+    }
+
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3589,21 +3776,38 @@ impl Window {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
+                self.track_click_displacement(mouse_move.position);
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
+                if mouse_down.button == MouseButton::Left {
+                    self.mouse_move_capture = None;
+                    self.mouse_press_origin = Some(mouse_down.position);
+                    self.mouse_click_cancelled = false;
+                }
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
+                if mouse_up.button == MouseButton::Left {
+                    self.track_click_displacement(mouse_up.position);
+                    if gesture_debug() {
+                        eprintln!("gputube: left release at {:?}, click_cancelled={}", mouse_up.position, self.mouse_click_cancelled);
+                    }
+                    self.mouse_press_origin = None;
+                    self.mouse_move_capture = None;
+                }
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MouseExited(mouse_exited) => {
+                if self.mouse_press_origin.is_some() {
+                    self.mouse_click_cancelled = true;
+                }
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -3662,10 +3866,35 @@ impl Window {
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
-        if let Some(any_mouse_event) = event.mouse_event() {
+        if let PlatformInput::MouseMove(mouse_move) = &event
+            && mouse_move.pressed_button == Some(MouseButton::Left)
+            && let Some(capture) = self.mouse_move_capture.as_mut()
+        {
+            capture(mouse_move, cx);
+        }
+
+        if !cx.propagate_event {
+            // A captured mouse drag consumed this move.
+        } else if let PlatformInput::ScrollWheel(scroll) = &event
+            && (self.update_touch_route(scroll) || self.dispatch_captured_touch_scroll(scroll, cx))
+        {
+            // A captured touch stays with its original handler.
+        } else if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
+        }
+
+        if let PlatformInput::ScrollWheel(scroll) = &event
+            && matches!(scroll.touch_phase, TouchPhase::Started)
+            && self.touch_scroll_capture.is_none()
+        {
+            // The first movement had no owner. The rest must not start a new action.
+            self.capture_touch_scroll(scroll, false, |_, _, _| {});
+        }
+
+        if matches!(event, PlatformInput::MouseUp(_)) {
+            self.touch_route.take_if(|route| route.tapping);
         }
 
         DispatchEventResult {
@@ -3675,7 +3904,8 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        let hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let mut hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.restrict_touch_hit_test(event, &mut hit_test);
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;
             self.reset_cursor_style(cx);

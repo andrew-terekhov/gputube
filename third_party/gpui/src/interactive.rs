@@ -79,6 +79,10 @@ impl Deref for ModifiersChangedEvent {
 /// Based on the winit enum of the same name.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TouchPhase {
+    /// A touchscreen contact begins before it has moved far enough to scroll.
+    Pressed,
+    /// The touchscreen contact will be dispatched as a pointer click.
+    Tapped,
     /// The touch started.
     Started,
     /// The touch event is moving.
@@ -86,6 +90,12 @@ pub enum TouchPhase {
     Moved,
     /// The touch phase has ended
     Ended,
+    /// The compositor cancelled the direct gesture.
+    Cancelled,
+    /// Scrolling driven by the velocity of a finished touch.
+    Momentum,
+    /// Momentum finished or was stopped by a new input.
+    MomentumEnded,
 }
 
 /// A mouse down event from the platform
@@ -372,6 +382,8 @@ pub struct ScrollWheelEvent {
 
     /// The phase of the touch event.
     pub touch_phase: TouchPhase,
+    /// A window-local sequence identifier for direct touchscreen input and its momentum.
+    pub touch_id: Option<u64>,
 }
 
 impl Sealed for ScrollWheelEvent {}

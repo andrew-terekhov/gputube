@@ -3,11 +3,18 @@ use super::*;
 impl GpuTube {
     /// What Next / autoplay plays: the Up next queue first, then the list the video came from.
     pub fn next_video(&self) -> Option<Video> {
+        if let Some(session) = &self.shorts {
+            return session.at(1).cloned();
+        }
         self.up_next.first().cloned().or_else(|| self.neighbor(1))
     }
 
     /// Play the next video (from Up next, or the list).
     pub fn play_next(&mut self, cx: &mut Context<Self>) {
+        if self.shorts.is_some() {
+            self.step_short(1, cx);
+            return;
+        }
         let from_queue = !self.up_next.is_empty();
         let Some(v) = self.next_video() else { return };
         let title = v.title.clone();
@@ -110,7 +117,9 @@ impl GpuTube {
 
     /// Next or previous: the receiver's queue while casting a list, else the list here.
     pub(crate) fn next_prev(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if self.casting.as_ref().is_some_and(|c| c.listed) {
+        if self.shorts.is_some() {
+            self.step_short(if forward { 1 } else { -1 }, cx);
+        } else if self.casting.as_ref().is_some_and(|c| c.listed) {
             self.cast_ctl(serde_json::json!({ "action": if forward { "next" } else { "prev" } }), cx);
         } else if forward {
             self.play_next(cx);

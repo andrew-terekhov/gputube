@@ -390,6 +390,11 @@ impl GpuTube {
             self.history_list.scroll_to_reveal_item(self.history_row_index(ix));
             return;
         }
+        if self.compact && self.tab == Tab::Home {
+            let row = ix + usize::from(self.home_shorts_row.is_some_and(|shelf| ix >= shelf));
+            self.home_list.scroll_to_reveal_item(row);
+            return;
+        }
         let (top, visible) = scroll_window(&self.vim_scroll, row_h, f32::from(window.viewport_size().height) - 160.);
         if ix < top {
             self.vim_scroll.scroll_to_item(ix, ScrollStrategy::Top);

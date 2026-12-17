@@ -39,6 +39,7 @@ mod playback;
 mod playlist_edit;
 mod session;
 mod settings;
+mod shorts;
 mod state;
 mod subscriptions;
 mod subtitles;
@@ -58,14 +59,7 @@ pub(crate) struct GpuTube {
     /// Pointer y and Continue watching height when that drag started.
     pub(crate) drag_from: (f32, f32),
     /// Pointer press on the video, deferred until release so a vertical drag does not click mpv.
-    pub(crate) video_swipe_start: Option<gpui::Point<Pixels>>,
-    pub(crate) video_swipe_active: bool,
-    pub(crate) video_click_count: usize,
-    /// Touch scroll accumulation for swipe down on the video and swipe up on the mini-player.
-    pub(crate) video_touch_swipe: SwipeMotion,
-    pub(crate) mini_touch_swipe: SwipeMotion,
-    pub(crate) mini_swipe_start: Option<gpui::Point<Pixels>>,
-    pub(crate) mini_swipe_active: bool,
+    pub(crate) player_gesture: Option<PlayerGesture>,
     /// The current compact watch/mini-player transition, if one is in flight.
     pub(crate) compact_transition: Option<CompactTransition>,
     pub(crate) continue_scroll: UniformListScrollHandle,
@@ -85,6 +79,15 @@ pub(crate) struct GpuTube {
     pub(crate) recs: Load<Video>,
     pub(crate) home: Load<Video>,
     pub(crate) shorts_feed: Load<Video>,
+    shorts_feed_load: browse::ShortsFeedLoad,
+    /// The generation occupying the metadata worker until its bounded batch exits.
+    shorts_metadata_worker: Option<u64>,
+    pub(crate) shorts: Option<shorts::ShortsSession>,
+    shorts_feed_current: Option<String>,
+    home_shorts_page: usize,
+    home_shorts_row: Option<usize>,
+    home_shorts_gesture: shorts::ShortsGesture,
+    home_list: ListState,
     /// Watch later, for its tab under the player; fetched when the tab is first shown.
     pub(crate) watch_later: Load<Video>,
     /// Description of the video `description_for` (one item); fetched when its tab is first shown.
@@ -292,8 +295,9 @@ pub(crate) struct GpuTube {
     pub(crate) nav: Vec<Video>,
     pub(crate) nav_pos: Option<usize>,
     pub(crate) nav_moving: bool,
-    pub(crate) prefetched: HashMap<String, Instant>,
+    pub(crate) prefetched: HashMap<(String, String), Instant>,
     pub(crate) prefetching: usize,
+    pub(crate) shorts_prefetching: bool,
     /// Videos or Shorts list of the History tab.
     pub(crate) history_view: ChannelView,
     /// Start time of a pasted link, taken by the next `start`.
@@ -389,6 +393,14 @@ impl GpuTube {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.player_gesture.take().is_some() {
+                if matches!(this.compact_transition, Some(CompactTransition::Dragging(_))) {
+                    this.settle_compact_page(this.compact_watch, this.compact_progress(), 0.);
+                }
+                cx.notify();
+            }
+        }).detach();
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
         // A close from the window manager asks the same question as our close button.
@@ -459,13 +471,7 @@ impl GpuTube {
             settings,
             dragging: None,
             drag_from: (0., 0.),
-            video_swipe_start: None,
-            video_swipe_active: false,
-            video_click_count: 1,
-            video_touch_swipe: SwipeMotion::default(),
-            mini_touch_swipe: SwipeMotion::default(),
-            mini_swipe_start: None,
-            mini_swipe_active: false,
+            player_gesture: None,
             compact_transition: None,
             continue_scroll: UniformListScrollHandle::new(),
             tab,
@@ -479,6 +485,14 @@ impl GpuTube {
             recs: Load::Idle,
             home: Load::Idle,
             shorts_feed: Load::Idle,
+            shorts_feed_load: Default::default(),
+            shorts_metadata_worker: None,
+            shorts: None,
+            shorts_feed_current: None,
+            home_shorts_page: 0,
+            home_shorts_row: None,
+            home_shorts_gesture: Default::default(),
+            home_list: ListState::new(0, ListAlignment::Top, px(600.)),
             watch_later: Load::Idle,
             description: Load::Idle,
             description_for: None,
@@ -595,6 +609,7 @@ impl GpuTube {
             nav_moving: false,
             prefetched: HashMap::new(),
             prefetching: 0,
+            shorts_prefetching: false,
             history_view: ChannelView::Videos,
             link_start: None,
             subs_wanted: None,
@@ -773,11 +788,7 @@ impl GpuTube {
             self.player.clear_action();
             match action.as_str() {
                 "next" => self.play_next(cx),
-                "prev" => {
-                    if let Some(v) = self.neighbor(-1) {
-                        self.play(v, None, cx);
-                    }
-                }
+                "prev" => self.next_prev(false, cx),
                 "speed" => self.cycle_speed(cx),
                 "pip" => {
                     self.toggle_pip(cx);
@@ -798,7 +809,8 @@ impl GpuTube {
             self.show_keys = !self.show_keys;
             cx.notify();
         }
-        let state = state.filter(|s| !s.idle && !self.loading);
+        let state = state.filter(|s| !s.idle && !self.loading
+            && (self.shorts.is_none() || Some(&s.path) == url.as_ref()));
         if let (Some(s), Some(v), true) = (&state, &self.current, self.casting.is_none()) {
             if s.playing && s.path == self.media_path(v) {
                 self.pip_resume = Some((v.id.clone(), s.position, s.paused));
@@ -832,7 +844,7 @@ impl GpuTube {
             }
             _ => {}
         }
-        if let (true, Some(s), Some(v)) = (self.settings.autoplay, &state, &self.current) {
+        if let (true, Some(s), Some(v)) = (self.settings.autoplay && self.shorts.is_none(), &state, &self.current) {
             if s.ended && self.ended.as_ref() != Some(&v.id) {
                 self.ended = Some(v.id.clone());
                 if let Some(next) = self.next_video() {
@@ -848,7 +860,11 @@ impl GpuTube {
             cx.notify();
         }
         if was_loading && !self.loading {
-            yt::timing("video start", self.load_started);
+            if self.shorts.is_some() && state.as_ref().is_some_and(|state| state.playing) {
+                yt::timing("Shorts playback ready", self.load_started);
+            } else {
+                yt::timing("video start", self.load_started);
+            }
             // mpv kept its old frame while the new video loaded; now show the new one.
             self.hide_while_loading = false;
         }

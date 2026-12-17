@@ -716,6 +716,12 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub(crate) fn handle_touch_scroll(&self, event: crate::ScrollWheelEvent) -> bool {
+        self.callbacks.borrow_mut().input.as_mut().is_some_and(|dispatch| {
+            !dispatch(PlatformInput::ScrollWheel(event)).default_prevented
+        })
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if let Some(ref mut fun) = self.callbacks.borrow_mut().input
             && !fun(input.clone()).propagate
