@@ -7,6 +7,7 @@ mod menus;
 mod overlays;
 mod settings;
 mod video;
+mod touch;
 mod widgets;
 
 pub(crate) use widgets::*;
@@ -45,6 +46,9 @@ fn search_chip(
 impl Render for GpuTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_compact(window);
+        let transition_rect = self.compact_transition_rect();
+        let transition_visible = transition_rect.is_some() && self.embed_content_allowed();
+        self.update_controls();
         if let (true, Some(video)) = (self.fullscreen, self.current.clone()) {
             // Only the video; f / Esc (here, or in mpv with its hotkeys on) and a double click leave fullscreen.
             if window.focused(cx).is_none() {
@@ -84,6 +88,8 @@ impl Render for GpuTube {
                     (Tab::History, _) => "History".to_string(),
                     (Tab::Downloads, _) => "Downloads".to_string(),
                     (Tab::Search, _) => "Search".to_string(),
+                    (Tab::Home, _) => "Home".to_string(),
+                    (Tab::Shorts, _) => "Shorts".to_string(),
                 };
                 let label = if n == 0 || !st.tab_counts {
                     label
@@ -223,8 +229,7 @@ impl Render for GpuTube {
                         .child(search_chip("search-content", format!("Type: {}", self.search_filter.kind.label()), "Cycle videos, any type, and Shorts only", self.search_filter.kind != yt::Content::default(), cycle_content, &self.hint_reg(), cx)),
                 )
         } else if self.compact {
-            let label = tabs.iter().find(|(_, t)| *t == self.tab).map_or_else(String::new, |(l, _)| l.clone());
-            self.render_compact_header(label, cx)
+            self.render_compact_header(cx)
         } else {
             div()
             .flex()
@@ -521,6 +526,26 @@ impl Render for GpuTube {
         let welcome = self.welcome_visible().then(|| self.render_welcome(cx));
         let mini_player = if self.compact { self.render_mini_player(cx) } else { None };
         let bottom_nav = self.compact.then(|| self.render_bottom_nav(cx));
+        let moving_video = self.embed.clone().zip(transition_rect).map(|(embed, rect)| {
+            canvas(|_, _, _| {}, move |b, _, window, _| {
+                let scale = window.scale_factor();
+                let to_device = |v: gpui::Pixels| (f32::from(v) * scale).round();
+                let x = to_device(b.origin.x) as i32;
+                let y = to_device(b.origin.y) as i32;
+                let right = to_device(b.origin.x + b.size.width) as i32;
+                let bottom = to_device(b.origin.y + b.size.height) as i32;
+                let size = window.viewport_size();
+                let win = (to_device(size.width).max(0.) as u32, to_device(size.height).max(0.) as u32);
+                let mut embed = embed.borrow_mut();
+                embed.place(x, y, (right - x).max(0) as u32, (bottom - y).max(0) as u32, scale, win);
+                embed.set_visible(transition_visible);
+            })
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.w))
+            .h(px(rect.h))
+        });
         div()
             .size_full()
             .relative()
@@ -559,6 +584,7 @@ impl Render for GpuTube {
             .children(sheet)
             .children(hint_overlay)
             .children(welcome)
+            .children(moving_video)
             // While dragging, X keeps sending us pointer events even over mpv's window.
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 // A text selection grows with the drag wherever the pointer goes — past the
@@ -566,6 +592,39 @@ impl Render for GpuTube {
                 // the press is down (text_press); a plain move after release must not extend.
                 if this.text_press && this.text_sel.as_mut().is_some_and(|sel| sel.drag_to(e.position)) {
                     cx.notify();
+                }
+                if let Some(start) = this.mini_swipe_start {
+                    let (dx, dy) = (f32::from(e.position.x - start.x), f32::from(e.position.y - start.y));
+                    if !this.mini_swipe_active && dy < -10. && dy.abs() > dx.abs() * 1.25 {
+                        this.mini_swipe_active = true;
+                    }
+                    if this.mini_swipe_active {
+                        if dy <= -20. && this.compact && !this.compact_watch {
+                            this.mini_swipe_start = None;
+                            this.mini_swipe_active = false;
+                            this.compact_page(true);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
+                if let Some(start) = this.video_swipe_start {
+                    let (dx, dy) = (f32::from(e.position.x - start.x), f32::from(e.position.y - start.y));
+                    if !this.video_swipe_active && dy.abs() > 28. && dy.abs() > dx.abs() * 1.25 {
+                        this.video_swipe_active = true;
+                    }
+                    if this.video_swipe_active {
+                        if dy < -72. && this.advance_short(cx) {
+                            this.video_swipe_start = None;
+                            this.video_swipe_active = false;
+                        } else if dy > 72. && this.compact && this.compact_watch {
+                            this.video_swipe_start = None;
+                            this.video_swipe_active = false;
+                            this.compact_page(false);
+                            cx.notify();
+                        }
+                        return;
+                    }
                 }
                 let Some(split) = this.dragging else { return };
                 let size = window.viewport_size();
@@ -595,9 +654,23 @@ impl Render for GpuTube {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, e: &gpui::MouseUpEvent, window, cx| {
                     // The press is over: a press that never dragged selects nothing.
                     this.text_press = false;
+                    this.mini_swipe_start = None;
+                    this.mini_swipe_active = false;
+                    if this.video_swipe_start.take().is_some() {
+                        if !this.video_swipe_active {
+                            if let Some(embed) = &this.embed {
+                                let at = embed.borrow().video_point(
+                                    f32::from(e.position.x), f32::from(e.position.y), window.scale_factor(),
+                                );
+                                this.video_tap(at, this.video_click_count > 1, cx);
+                            }
+                        }
+                        this.video_swipe_active = false;
+                        this.video_click_count = 1;
+                    }
                     if this.text_sel.as_ref().is_some_and(|sel| sel.range().is_empty()) {
                         this.text_sel = None;
                     }
@@ -618,7 +691,13 @@ impl GpuTube {
         } else {
             // Fills the player section; mpv letterboxes the video inside. Compact: 16:9 across the width.
             screen = if self.compact_tall() {
-                screen.w_full().flex_none().h(px(((self.compact_w - 16.) * 9. / 16.).round()))
+                let height = if video.short {
+                    // Reserve space for the title, actions and navigation below a vertical clip.
+                    (self.compact_w * 16. / 9.).min(self.compact_h - 300.).max(self.compact_w * 9. / 16.)
+                } else {
+                    self.compact_w * 9. / 16.
+                };
+                screen.w_full().flex_none().h(px(height.round()))
             } else {
                 screen.w_full().flex_1().min_h_0()
             };
@@ -745,7 +824,9 @@ impl GpuTube {
                     embed.borrow().video_point(f32::from(p.x), f32::from(p.y), window.scale_factor())
                 }
             };
-            let (at_move, at_down) = (at.clone(), at);
+            let at_move = at.clone();
+            let at_left = at.clone();
+            let at_down = at;
             screen = screen.child(
                 div()
                     .id("screen-pointer")
@@ -754,7 +835,9 @@ impl GpuTube {
                     .left_0()
                     .size_full()
                     .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, window, _| {
-                        this.player.pointer(Some(at_move(ev.position, window)), None, false);
+                        if !this.compact && !this.video_swipe_active {
+                            this.player.pointer(Some(at_move(ev.position, window)), None, false);
+                        }
                     }))
                     .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                         if !*hovered {
@@ -764,9 +847,16 @@ impl GpuTube {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener({
-                            let at = at_down.clone();
-                            move |this, ev: &gpui::MouseDownEvent, window, _| {
-                                this.player.pointer(Some(at(ev.position, window)), Some(0), ev.click_count > 1);
+                            move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                if full || !this.compact {
+                                    // The fullscreen render has no root mouse-up handler: keep
+                                    // its existing immediate click path, and never arm a swipe.
+                                    this.video_tap(at_left(ev.position, window), ev.click_count > 1, cx);
+                                } else {
+                                    this.video_swipe_start = Some(ev.position);
+                                    this.video_swipe_active = false;
+                                    this.video_click_count = ev.click_count;
+                                }
                             }
                         }),
                     )
@@ -775,10 +865,29 @@ impl GpuTube {
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, _| {
                             this.player.pointer(Some(at_down(ev.position, window)), Some(2), false);
                         }),
-                    ),
+                    )
+                    .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                        if full || !this.compact || !ev.delta.precise() { return; }
+                        if matches!(ev.touch_phase, gpui::TouchPhase::Started) {
+                            this.video_touch_swipe = SwipeMotion::default();
+                        }
+                        let dy = f32::from(ev.delta.pixel_delta(px(1.)).y);
+                        if dy == 0. || this.video_touch_swipe.consumed { return; }
+                        cx.stop_propagation();
+                        if dy < 0. {
+                            if this.video_touch_swipe.push(dy, -1., 72.) && this.advance_short(cx) {
+                                this.video_touch_swipe.consumed = true;
+                            }
+                            return;
+                        }
+                        if this.video_touch_swipe.push(dy, 1., 72.) && this.compact && this.compact_watch {
+                            this.compact_page(false);
+                            cx.notify();
+                        }
+                    })),
             );
         }
-        if let Some(embed) = self.embed.clone() {
+        if let Some(embed) = self.embed.clone().filter(|_| full || self.compact_transition.is_none()) {
             screen = screen.child(
                 canvas(|_, _, _| {}, move |b, _, window, _| {
                     let s = window.scale_factor();
@@ -789,6 +898,12 @@ impl GpuTube {
                     let bot = px(b.origin.y + b.size.height) as i32;
                     let size = window.viewport_size();
                     let win = (px(size.width).max(0.) as u32, px(size.height).max(0.) as u32);
+                    #[cfg(target_os = "linux")]
+                    if let Embed::Wayland(v) = &*embed.borrow() {
+                        if v.controls_size().is_some_and(|(w,h,_)| (w - f32::from(b.size.width)).abs() > 2. || (h - f32::from(b.size.height)).abs() > 3.) {
+                            window.request_animation_frame();
+                        }
+                    }
                     embed.borrow_mut().place(x, y, (r - x).max(0) as u32, (bot - y).max(0) as u32, s, win);
                 })
                 .absolute()

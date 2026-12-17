@@ -184,6 +184,9 @@ impl GpuTube {
     /// restarts at its position, like after any player-setting change.
     pub(crate) fn reload_auth(&mut self, cx: &mut Context<Self>) {
         self.cfg = Arc::new(Config::load());
+        for key in ["home", "shorts-feed"] { *self.generations.entry(key).or_insert(0) += 1; }
+        self.home = Load::Idle;
+        self.shorts_feed = Load::Idle;
         self.account = None;
         account::forget();
         clear_failed(&mut self.subs.groups);
@@ -386,6 +389,7 @@ impl GpuTube {
         self.subs.open = None;
         self.playlists.open = None;
         self.tab = match self.tab {
+            Tab::Playlists | Tab::Shorts if self.compact => Tab::Home,
             Tab::Playlists => Tab::Subscriptions,
             t => t,
         };

@@ -29,11 +29,23 @@ fn buffering_at_start(s: &player::State, url: Option<&str>, loading: bool, waite
         && s.error.is_none()
 }
 
+fn window_resume_state(id: &str, path: &str, state: Option<&player::State>, saved: Option<&(String, f64, bool)>, history: f64) -> (f64, bool) {
+    state.filter(|s| s.playing && !s.idle && s.path == path)
+        .map(|s| (s.position, s.paused))
+        .or_else(|| saved.filter(|(saved_id, _, _)| saved_id == id).map(|(_, pos, paused)| (*pos, *paused)))
+        .unwrap_or((history, false))
+}
+
 impl GpuTube {
-    /// Move the video into / out of its own always-on-top window (restarts mpv in place).
-    /// Right click → Play in separate window: the video in an mpv window of its own, from where
-    /// you left it; the app's player keeps what it plays.
+    /// On a phone transfer the current video to mpv. Other clips open independently.
     pub(crate) fn play_separate(&mut self, video: &Video, cx: &mut Context<Self>) {
+        // Move the playing clip to mpv instead of starting a second audio stream on phones.
+        if self.compact && !self.pip && self.casting.is_none() && self.player.alive()
+            && self.current.as_ref().is_some_and(|v| v.id == video.id)
+        {
+            self.toggle_pip(cx);
+            return;
+        }
         let start = self.history.position(&video.id);
         let result = player::play_separate(&self.cfg, &self.settings, &self.media_path(video), start);
         if result.is_ok() {
@@ -49,19 +61,36 @@ impl GpuTube {
         cx.notify();
     }
 
+    /// Move the current video between embedded and external playback.
     pub(crate) fn toggle_pip(&mut self, cx: &mut Context<Self>) {
         self.pip = !self.pip;
         if let (true, Some(video)) = (self.player.alive(), self.current.clone()) {
-            let paused = self.state.as_ref().is_some_and(|s| s.paused);
+            let (position, paused) = self.window_resume(&video);
+            self.pip_resume = Some((video.id.clone(), position, paused));
+            self.link_start = Some(position);
             self.start(video, paused);
+            self.state = None;
         }
         self.sync_embed();
         cx.notify();
     }
 
+    pub(crate) fn window_resume(&self, video: &Video) -> (f64, bool) {
+        window_resume_state(&video.id, &self.media_path(video), self.state.as_ref(), self.pip_resume.as_ref(), self.history.position(&video.id))
+    }
+
     /// Show mpv's window only when it has something current to show and nothing covers it.
     pub(crate) fn sync_embed(&mut self) {
-        let visible = self.player.alive()
+        let visible = self.embed_content_allowed()
+            && (!self.right_collapsed || self.compact_transition.is_some());
+        if let Some(e) = &self.embed {
+            e.borrow_mut().set_visible(visible);
+        }
+    }
+
+    /// State conditions shared by normal layout visibility and the moving-video canvas.
+    pub(crate) fn embed_content_allowed(&mut self) -> bool {
+        self.player.alive()
             && !(self.loading && self.hide_while_loading)
             && !self.saving
             && !self.show_keys
@@ -69,15 +98,11 @@ impl GpuTube {
             && !self.video_menu.as_ref().is_some_and(|m| m.2)
             && self.casting.is_none()
             && !self.lower_full
-            && !self.right_collapsed
             // The connect screen is a GPUI overlay; a native child window would float above it.
             && !self.welcome_visible()
             // Audio only: keep showing the thumbnail.
             && !self.settings.audio_only
-            && self.picked_quality() != Some(0);
-        if let Some(e) = &self.embed {
-            e.borrow_mut().set_visible(visible);
-        }
+            && self.picked_quality() != Some(0)
     }
 
     /// Play `video`; `queue` is the list it was picked from (None keeps the current one).
@@ -202,6 +227,7 @@ impl GpuTube {
 
     /// Load `video` into mpv at its resume position.
     pub(crate) fn start(&mut self, video: Video, paused: bool) {
+        self.player_generation = self.player_generation.wrapping_add(1);
         if self.embed.is_none() {
             self.embed = Embed::new().map(|e| Rc::new(RefCell::new(e)));
             if self.embed.is_none() {
@@ -600,6 +626,17 @@ mod tests {
 
     fn buffering() -> player::State {
         player::State { path: "stream".into(), paused_for_cache: true, duration: 60., ..Default::default() }
+    }
+
+    #[test]
+    fn window_resume_preserves_position_and_pause_and_ignores_other_videos() {
+        let current = player::State { path: "current".into(), playing: true, position: 42., paused: true, ..Default::default() };
+        let saved = ("id".to_string(), 30., false);
+        assert_eq!(window_resume_state("id", "current", Some(&current), Some(&saved), 10.), (42., true));
+        assert_eq!(window_resume_state("id", "other", Some(&current), Some(&saved), 10.), (30., false));
+        assert_eq!(window_resume_state("new", "other", Some(&current), Some(&saved), 10.), (10., false));
+        let paused_saved = ("id".to_string(), 42., true);
+        assert_eq!(window_resume_state("id", "current", None, Some(&paused_saved), 10.), (42., true));
     }
 
     #[test]

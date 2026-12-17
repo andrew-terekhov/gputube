@@ -673,7 +673,39 @@ pub fn history_more(cfg: &Config, account: Option<Arc<Account>>, token: &str, li
 }
 
 pub fn recommendations(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
-    list(cfg, ":ytrec", 60, on)
+    fast_first("home", |out| any_account(cfg, |a| a.browse_videos("FEwhat_to_watch", 100, out)),
+        on, |out| list(cfg, ":ytrec", 60, out))
+}
+
+/// Use the actual Shorts sequence. If unavailable, keep only the current account's Home Shorts.
+pub fn shorts_feed(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
+    let ids = match any_account(cfg, |a| a.shorts_sequence()) {
+        Err(e) if e == crate::backend::account::SIGNED_OUT => return Err(e),
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => return any_account(cfg, |a| a.browse_videos("FEwhat_to_watch", 100, &mut |v| {
+            if v.short { on(v); }
+        })).map(|_| ()),
+    };
+    // Only public metadata goes through oEmbed. Keep the sequence order and bound concurrency.
+    for batch in ids.chunks(4) {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch.iter().map(|id| scope.spawn(move || {
+                let url = format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}");
+                let meta = crate::backend::http::agent().get(&url).timeout(std::time::Duration::from_secs(5))
+                    .call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()).unwrap_or_default();
+                Video {
+                    id: id.clone(), short: true, live: false, watched: None, duration: None, views: None,
+                    title: meta["title"].as_str().unwrap_or("Shorts").to_string(),
+                    channel: meta["author_name"].as_str().map(str::to_owned),
+                    channel_url: meta["author_url"].as_str().map(str::to_owned),
+                }
+            })).collect();
+            for job in jobs {
+                if let Ok(v) = job.join() { on(v); }
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Fallback "recommendations" without login: latest uploads of the given channel.
@@ -681,9 +713,14 @@ pub fn channel_uploads(cfg: &Config, channel_url: &str, on: &mut dyn FnMut(Video
     list(cfg, &format!("{}/videos", channel_url.trim_end_matches('/')), 40, on)
 }
 
-/// The logged-out home: a shuffled mix of random topic searches. YouTube's own home feed,
-/// trending and popular pages all require a login, so anonymous sessions get this instead.
+/// The guest home tries YouTube first and falls back to a shuffled mix of topic searches.
 pub fn anonymous(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
+    // YouTube sometimes serves only a sign-in prompt to a fresh visitor.
+    fast_first("guest home", |out| Account::anonymous().browse_videos("FEwhat_to_watch", 60, out),
+        on, |out| anonymous_mix(cfg, out))
+}
+
+fn anonymous_mix(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
     const TOPICS: &[&str] = &[
         "official music video",
         "video game gameplay",

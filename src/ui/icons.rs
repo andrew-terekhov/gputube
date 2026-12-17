@@ -25,6 +25,7 @@ const ICONS: &[(&str, &str)] = &[
     ("next", icon!(r#"<path d="M5 4l10 8-10 8z" fill="black"/><path d="M19 5v14"/>"#)),
     ("back", icon!(r#"<path d="M11 19l-9-7 9-7zM22 19l-9-7 9-7z" fill="black"/>"#)),
     ("forward", icon!(r#"<path d="M13 19l9-7-9-7zM2 19l9-7-9-7z" fill="black"/>"#)),
+    ("exit-full", icon!(r#"<path d="M3 8h5V3M21 8h-5V3M3 16h5v5M21 16h-5v5"/>"#)),
     ("fullscreen", icon!(r#"<path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/>"#)),
     ("subscribe", icon!(r#"<circle cx="9" cy="8" r="4"/><path d="M2 21v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M19 8v6M16 11h6"/>"#)),
     ("subscribed", icon!(r#"<circle cx="9" cy="8" r="4"/><path d="M2 21v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 11l2 2 4-4"/>"#)),
@@ -43,6 +44,10 @@ const ICONS: &[(&str, &str)] = &[
     ("minimize", icon!(r#"<path d="M5 12h14"/>"#)),
     ("maximize", icon!(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#)),
     ("more", icon!(r#"<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>"#)),
+    ("shorts", icon!(r#"<rect x="5" y="2" width="14" height="20" rx="4"/><path d="M10 9l5 3-5 3z" fill="black"/>"#)),
+    ("subscriptions", icon!(r#"<path d="M7 2h10M4 5h16"/><rect x="2" y="8" width="20" height="14" rx="3"/><path d="M10 12l5 3-5 3z" fill="black"/>"#)),
+    ("you", icon!(r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="9" r="3"/><path d="M5 19a8 8 0 0 1 14 0"/>"#)),
+    ("collapse", icon!(r#"<path d="M4 8l8 8 8-8"/>"#)),
     ("home", icon!(r#"<path d="M3 11l9-8 9 8M5 9v12h5v-6h4v6h5V9"/>"#)),
     ("add", icon!(r#"<path d="M12 5v14M5 12h14"/>"#)),
     ("bell", icon!(r#"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0"/>"#)),
@@ -80,4 +85,11 @@ impl AssetSource for Assets {
     fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
         Ok(ICONS.iter().map(|(n, _)| path(n)).collect())
     }
+}
+
+/// Embed an icon in a larger SVG, using the original 24-unit coordinate system.
+pub(crate) fn white_group(name: &str) -> String {
+    let Some((_, svg)) = ICONS.iter().find(|(key, _)| *key == name) else { return String::new() };
+    svg.replace("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"", "<g")
+        .replace("</svg>", "</g>").replace("black", "white")
 }

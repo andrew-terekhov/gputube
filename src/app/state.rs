@@ -2,12 +2,116 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Tab {
+    Home,
+    Shorts,
     Subscriptions,
     Playlists,
     History,
     Downloads,
     Search,
     Settings,
+}
+
+/// Accumulated precise scroll motion used to recognize a touch swipe. GPUI emits the first
+/// scroll delta as the full distance from the finger-down point, then incremental deltas.
+#[derive(Default)]
+pub(crate) struct SwipeMotion {
+    pub(crate) consumed: bool,
+    pub(crate) y: f32,
+    pub(crate) last: Option<Instant>,
+}
+
+/// A logical-pixel rectangle used to move the video between the watch page and its mini-player
+/// thumbnail. The native Wayland subsurface is placed into this same rectangle while animating.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompactVideoRect {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompactTransition {
+    pub(crate) from: CompactVideoRect,
+    pub(crate) to: CompactVideoRect,
+    pub(crate) started: Instant,
+}
+
+impl CompactTransition {
+    pub(crate) const DURATION: Duration = Duration::from_millis(340);
+
+    pub(crate) fn rect(self, now: Instant) -> Option<CompactVideoRect> {
+        let t = now.duration_since(self.started).as_secs_f32() / Self::DURATION.as_secs_f32();
+        if t >= 1. { return None; }
+        // Smoothstep: soft start and stop with no overshoot, which keeps the native surface
+        // aligned to its container throughout the move.
+        let t = t.clamp(0., 1.);
+        let t = t * t * (3. - 2. * t);
+        Some(CompactVideoRect {
+            x: self.from.x + (self.to.x - self.from.x) * t,
+            y: self.from.y + (self.to.y - self.from.y) * t,
+            w: self.from.w + (self.to.w - self.from.w) * t,
+            h: self.from.h + (self.to.h - self.from.h) * t,
+        })
+    }
+}
+
+impl SwipeMotion {
+    pub(crate) fn push(&mut self, dy: f32, direction: f32, threshold: f32) -> bool {
+        let now = Instant::now();
+        if self.last.is_none_or(|last| now.duration_since(last) > Duration::from_millis(450))
+            || self.y.signum() != 0. && self.y.signum() != dy.signum()
+        {
+            self.y = 0.;
+        }
+        self.last = Some(now);
+        self.y += dy;
+        if self.y * direction >= threshold {
+            self.y = 0.;
+            self.last = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod swipe_tests {
+    use super::*;
+
+    #[test]
+    fn mini_player_swipe_up_fits_inside_its_bar() {
+        let mut swipe = SwipeMotion::default();
+        assert!(!swipe.push(-12., -1., 20.));
+        assert!(swipe.push(-10., -1., 20.));
+    }
+
+    #[test]
+    fn video_swipe_down_uses_its_own_threshold_and_direction() {
+        let mut swipe = SwipeMotion::default();
+        assert!(!swipe.push(-80., 1., 72.));
+        assert!(swipe.push(80., 1., 72.));
+    }
+}
+
+#[cfg(test)]
+mod compact_transition_tests {
+    use super::*;
+
+    #[test]
+    fn compact_video_moves_and_scales_smoothly_between_endpoints() {
+        let started = Instant::now();
+        let transition = CompactTransition {
+            from: CompactVideoRect { x: 0., y: 0., w: 400., h: 225. },
+            to: CompactVideoRect { x: 12., y: 680., w: 71., h: 40. },
+            started,
+        };
+        let middle = transition.rect(started + Duration::from_millis(170)).unwrap();
+        assert_eq!((middle.x, middle.y, middle.w, middle.h), (6., 340., 235.5, 132.5));
+        assert!(transition.rect(started + CompactTransition::DURATION).is_none());
+    }
 }
 
 /// A split being dragged: the column divider, the one between player and recommendations,

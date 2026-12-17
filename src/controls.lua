@@ -19,6 +19,10 @@ local overlay = mp.create_osd_overlay("ass-events")
 local visible = false
 local hide_timer
 local touch = false
+local scale = 1
+local timeline = mp.create_osd_overlay("ass-events")
+timeline.z = 2
+local pending_tap
 local L = {} -- layout of the current frame: named rectangles {x1, y1, x2, y2}
 
 local LEFT = { "play", "prev", "next", "mute", "vol", "time" }
@@ -60,9 +64,31 @@ local function remove_picture()
     end
 end
 
+-- GPUI sends the buffer scale. Use the same physical coordinates for ASS and hit testing.
+local function touch_layout(w, h)
+    local u = math.min(scale, w / 280, h / 174)
+    local m, mid = 14 * u, h / 2
+    local function button(x, y, radius)
+        local r = (radius or 23) * u
+        return { x - r, y - r, x + r, y + r }
+    end
+    local dx = math.min(w * 0.25, 106 * u)
+    L = { w = w, h = h, u = u, bar = 52 * u, m = m, ty = h - 12 * u,
+        play = button(w / 2, mid, 32),
+        prev = button(w / 2 - dx, mid, 26), next = button(w / 2 + dx, mid, 26),
+        mute = button(28 * u, 25 * u), speed = button(w - 30 * u, 25 * u),
+        pip = button(w - (opts.cc and 130 or 80) * u, 25 * u),
+        full = button(w - 28 * u, h - 43 * u),
+        seek = { 0, h - 20 * u, w, h },
+    }
+    if opts.cc then L.cc = button(w - 80 * u, 25 * u) end
+    return true
+end
+
 local function layout()
     local w, h = mp.get_osd_size()
     if not w or w < 120 or h < 120 then return false end
+    if touch then return touch_layout(w, h) end
     local u = math.max(1, h / 540)
     local bar, m = i(46 * u), i(12 * u)
     local ty = h - bar
@@ -132,6 +158,36 @@ end
 
 local function center(r) return (r[1] + r[3]) / 2, (r[2] + r[4]) / 2 end
 
+local function circle(color, alpha, x, y, radius)
+    local pts = {}
+    for k = 0, 47 do
+        local angle = k * math.pi / 24
+        pts[#pts + 1] = x + radius * math.cos(angle)
+        pts[#pts + 1] = y + radius * math.sin(angle)
+    end
+    return poly(color, alpha, pts)
+end
+
+local function update(layer, data)
+    if layer.data == data and layer.res_x == L.w and layer.res_y == L.h then return end
+    layer.res_x, layer.res_y, layer.data = L.w, L.h, data
+    layer:update()
+end
+
+local function progress(pos, dur)
+    local u, m, w, h = L.u, L.m, L.w, L.h
+    local y = h - 10 * u
+    local text = clock(pos) .. (dur > 0 and " / " .. clock(dur) or "")
+    local data = string.format("{\\an4\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&HFFFFFF&}%s",
+        i(m), i(h - 41 * u), i(17 * u), text)
+    if dur > 0 then
+        local x = m + (w - 2 * m) * math.min(1, math.max(0, pos / dur))
+        data = table.concat({ data, rect("FFFFFF", 0x88, m, y - 2*u, w - m, y + 2*u),
+            rect(opts.accent, 0, m, y - 2*u, x, y + 2*u), circle(opts.accent, 0, x, y, 6*u) }, "\n")
+    end
+    update(timeline, data)
+end
+
 local function render()
     if not visible or not layout() then return end
     local u, bar, m, ty, w, h = L.u, L.bar, L.m, L.ty, L.w, L.h
@@ -142,52 +198,63 @@ local function render()
     local muted = mp.get_property_bool("mute")
     local speed = mp.get_property_number("speed") or 1
     local white, grey = "FFFFFF", "A0A0A0"
-    local s = bar * 0.5
+    local s = touch and 29 * u or bar * 0.5
     local out = {}
     local function add(str) out[#out + 1] = str end
 
-    -- shade behind the controls, darker towards the bottom
-    add(rect("000000", 0xC0, 0, L.panel[2], w, ty + i(bar * 0.4)))
-    add(rect("000000", 0x90, 0, ty + i(bar * 0.4), w, h))
+    if touch then
+        add(rect("000000", 0x89, 0, 0, w, h))
+        for _, name in ipairs({ "prev", "play", "next" }) do
+            local x, y = center(L[name])
+            add(circle("000000", 0x75, x, y, (name == "play" and 30 or 23) * u))
+        end
+        progress(pos, dur)
+    else
+        -- shade behind the controls, darker towards the bottom
+        add(rect("000000", 0xC0, 0, L.panel[2], w, ty + i(bar * 0.4)))
+        add(rect("000000", 0x90, 0, ty + i(bar * 0.4), w, h))
 
-    -- seek line
-    local sy1, sy2 = ty - i(8 * u), ty - i(5 * u)
-    add(rect(grey, 0x70, m, sy1, w - m, sy2))
-    if dur > 0 then
-        local x = m + (w - 2 * m) * math.min(1, pos / dur)
-        add(rect(opts.accent, 0x00, m, sy1, x, sy2))
-        add(rect(opts.accent, 0x00, x - i(3 * u), sy1 - i(2 * u), x + i(3 * u), sy2 + i(2 * u)))
-    end
+        -- seek line
+        local sy1, sy2 = ty - i(8 * u), ty - i(5 * u)
+        add(rect(grey, 0x70, m, sy1, w - m, sy2))
+        if dur > 0 then
+            local x = m + (w - 2 * m) * math.min(1, pos / dur)
+            add(rect(opts.accent, 0x00, m, sy1, x, sy2))
+            add(rect(opts.accent, 0x00, x - i(3 * u), sy1 - i(2 * u), x + i(3 * u), sy2 + i(2 * u)))
+        end
 
-    -- pointing at the seek line: the time there, and the picture of the video at that moment
-    local mx, my = mp.get_mouse_pos()
-    if dur > 0 and inside(L.seek, mx, my) then
-        local t = math.max(0, math.min(1, (mx - m) / (w - 2 * m))) * dur
-        local raw, fx, fy = frame_at(t)
-        local pw, ph = 0, 0
-        if raw then pw, ph = sb.w, sb.h end
-        local lw, lh = i(54 * u), i(22 * u)
-        local half = math.max(pw, lw) / 2 + i(6 * u)
-        local hx = math.max(half, math.min(w - half, mx))
-        local ly2 = sy1 - i(10 * u) -- the label's bottom
-        local ly1 = ly2 - lh
-        add(rect("000000", 0x60, hx - lw / 2, ly1, hx + lw / 2, ly2))
-        add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&H%s&}%s", i(hx), i((ly1 + ly2) / 2), i(15 * u), white, clock(t)))
-        if raw then
-            local ix, iy = i(hx - pw / 2), i(ly1 - ph - i(4 * u))
-            picture_shown = true
-            mp.command_native({ name = "overlay-add", id = 0, x = ix, y = iy, file = raw.file, offset = (fy * raw.w + fx) * 4,
-                fmt = "bgra", w = pw, h = ph, stride = raw.w * 4 })
+        -- pointing at the seek line: the time there, and the picture of the video at that moment
+        local mx, my = mp.get_mouse_pos()
+        if dur > 0 and inside(L.seek, mx, my) then
+            local t = math.max(0, math.min(1, (mx - m) / (w - 2 * m))) * dur
+            local raw, fx, fy = frame_at(t)
+            local pw, ph = 0, 0
+            if raw then pw, ph = sb.w, sb.h end
+            local lw, lh = i(54 * u), i(22 * u)
+            local half = math.max(pw, lw) / 2 + i(6 * u)
+            local hx = math.max(half, math.min(w - half, mx))
+            local ly2 = sy1 - i(10 * u) -- the label's bottom
+            local ly1 = ly2 - lh
+            add(rect("000000", 0x60, hx - lw / 2, ly1, hx + lw / 2, ly2))
+            add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\fs%d\\1c&H%s&}%s", i(hx), i((ly1 + ly2) / 2), i(15 * u), white, clock(t)))
+            if raw then
+                local ix, iy = i(hx - pw / 2), i(ly1 - ph - i(4 * u))
+                picture_shown = true
+                mp.command_native({ name = "overlay-add", id = 0, x = ix, y = iy, file = raw.file, offset = (fy * raw.w + fx) * 4,
+                    fmt = "bgra", w = pw, h = ph, stride = raw.w * 4 })
+            else
+                remove_picture()
+            end
         else
             remove_picture()
         end
-    else
-        remove_picture()
+
     end
 
     local cx, cy
     if L.play then
         cx, cy = center(L.play)
+        local s = touch and 34 * u or s
         if paused then
             add(poly(white, 0, { cx - s * 0.3, cy - s * 0.45, cx - s * 0.3, cy + s * 0.45, cx + s * 0.45, cy }))
         else
@@ -260,11 +327,11 @@ local function render()
             add(rect(white, 0, cx - a, cy - b, cx - a + t, cy + b))
             add(rect(white, 0, cx + a - t, cy - b, cx + a, cy + b))
         end
-        add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\b1\\fs%d\\1c&H%s&}CC", i(cx), i(cy), i(15 * u), on and "000000" or white))
+        add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad0\\b1\\fs%d\\1c&H%s&}CC", i(cx), i(cy), i((touch and 18 or 15) * u), on and "000000" or white))
     end
     if L.speed then
         cx, cy = center(L.speed)
-        add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad1\\fs%d\\1c&H%s&}%s", i(cx), i(cy), i(18 * u), white, string.format("%g×", speed)))
+        add(string.format("{\\an5\\pos(%d,%d)\\bord0\\shad1\\fs%d\\1c&H%s&}%s", i(cx), i(cy), i((touch and 22 or 18) * u), white, string.format("%g×", speed)))
     end
     if L.pip then
         cx, cy = center(L.pip)
@@ -285,14 +352,16 @@ local function render()
         end
     end
 
-    overlay.res_x, overlay.res_y = w, h
-    overlay.data = table.concat(out, "\n")
-    overlay:update()
+    update(overlay, table.concat(out, "\n"))
 end
 
 local function hide()
     visible = false
+    if hide_timer then hide_timer:kill() end
+    if pending_tap then pending_tap:kill(); pending_tap = nil end
     overlay:remove()
+    timeline:remove()
+    overlay.data, timeline.data = "", ""
     remove_picture()
 end
 
@@ -303,13 +372,20 @@ local function show()
     local x, y = mp.get_mouse_pos()
     -- stays while the pointer is on the bar itself (a finger leaves no pointer there)
     if touch then
-        hide_timer = mp.add_timeout(3.5, hide)
+        hide_timer = mp.add_timeout(4, function()
+            if not mp.get_property_bool("pause") then hide() end
+        end)
     elseif layout() and not inside(L.panel, x, y) then
         hide_timer = mp.add_timeout(2.5, hide)
     end
 end
 
-mp.observe_property("user-data/gputube/touch", "native", function(_, v) touch = v == "yes" end)
+mp.observe_property("user-data/gputube/touch", "native", function(_, v)
+    local density = tonumber(v) or 0
+    if touch ~= (density > 0) then hide() end
+    touch, scale = density > 0, math.max(1, density)
+    if visible then render() end
+end)
 
 mp.observe_property("mouse-pos", "native", function(_, p)
     if touch then
@@ -322,10 +398,19 @@ mp.observe_property("mouse-pos", "native", function(_, p)
     end
 end)
 
-for _, name in ipairs({ "pause", "volume", "mute", "fullscreen", "duration", "speed", "sid", "sub-visibility" }) do
+mp.observe_property("pause", "bool", function() if visible then show() end end)
+mp.observe_property("osd-dimensions", "native", function() if visible then render() end end)
+for _, name in ipairs({ "volume", "mute", "fullscreen", "duration", "speed", "sid", "sub-visibility" }) do
     mp.observe_property(name, nil, function() if visible then render() end end)
 end
-mp.add_periodic_timer(0.25, function() if visible then render() end end)
+mp.add_periodic_timer(0.25, function()
+    if not visible then return end
+    if touch and L.w then
+        progress(mp.get_property_number("time-pos") or 0, mp.get_property_number("duration") or 0)
+    else
+        render()
+    end
+end)
 
 -- A seek fetches the new range before the picture moves, and playback waits when the cache runs
 -- dry: say so over the video, or a frozen frame with no OSD (osd-level=0) looks stuck. Shown
@@ -348,7 +433,7 @@ local function status_show()
     local u = math.max(1, h / 540)
     status_shown = true
     status.res_x, status.res_y = w, h
-    status.data = string.format("{\\an5\\pos(%d,%d)\\bord0\\shad1\\fs%d\\1c&HFFFFFF&}%s", i(w / 2), i(h / 2), i(22 * u), text)
+    status.data = string.format("{\\an5\\pos(%d,%d)\\bord0\\shad1\\fs%d\\1c&HFFFFFF&}%s", i(w / 2), i(touch and h * 0.32 or h / 2), i(touch and 16 * scale or 22 * u), text)
     status:update()
 end
 
@@ -356,7 +441,7 @@ local function status_update()
     if status_timer then status_timer:kill() end
     status_timer = nil
     if mp.get_property_bool("seeking") or mp.get_property_bool("paused-for-cache") then
-        status_timer = mp.add_timeout(0.3, status_show)
+        status_timer = mp.add_timeout(touch and 0.8 or 0.3, status_show)
     else
         status_clear()
     end
@@ -365,13 +450,25 @@ for _, name in ipairs({ "seeking", "paused-for-cache" }) do
     mp.observe_property(name, "bool", status_update)
 end
 
-local function on_bar(x, y) return visible and layout() and inside(L.panel, x, y) end
+local function on_bar(x, y)
+    if not visible or not layout() then return false end
+    if not touch then return inside(L.panel, x, y) end
+    for _, key in ipairs({ "play", "prev", "next", "mute", "cc", "speed", "pip", "full", "seek" }) do
+        if inside(L[key], x, y) then return true end
+    end
+    return false
+end
 local function ask_app(what) mp.set_property("user-data/gputube/action", what) end
 
 mp.add_forced_key_binding("MBTN_LEFT", "gputube-click", function()
     local x, y = mp.get_mouse_pos()
     if not on_bar(x, y) and touch then
-        if visible then hide() else show() end
+        -- A side double tap should never flash the controls on its first tap.
+        if pending_tap then pending_tap:kill() end
+        pending_tap = mp.add_timeout(0.28, function()
+            pending_tap = nil
+            if visible then hide() else show() end
+        end)
         return
     elseif not on_bar(x, y) then
         mp.commandv("cycle", "pause")
@@ -413,6 +510,7 @@ end)
 
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "gputube-dblclick", function()
     local x, y = mp.get_mouse_pos()
+    if pending_tap then pending_tap:kill(); pending_tap = nil end
     if on_bar(x, y) then return end
     local w = mp.get_osd_size()
     if touch and w and x < w / 3 then

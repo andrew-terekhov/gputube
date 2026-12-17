@@ -30,6 +30,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
+
 struct State;
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
@@ -43,6 +44,9 @@ macro_rules! ignore_events {
     )*};
 }
 ignore_events!(WlCompositor, WlSubcompositor, WlSurface, WlSubsurface, WlRegion, WpViewporter, WpViewport);
+
+mod overlay;
+use overlay::Overlay;
 
 type EglDisplay = *mut c_void;
 type EglConfig = *mut c_void;
@@ -229,6 +233,7 @@ pub struct WaylandVideo {
     state: State,
     child: WlSurface,
     sub: WlSubsurface,
+    overlay: Option<Overlay>,
     /// Sizes the surface exactly, whatever the display scale (None: the compositor has no
     /// wp_viewporter, and the buffer is a whole-number multiple of the logical size instead).
     viewport: Option<WpViewport>,
@@ -299,7 +304,21 @@ impl WaylandVideo {
             .name("video".into())
             .spawn(move || render_loop(owned, rx, tx, thread_host, thread_child, thread_conn))
             .map_err(|e| format!("video thread: {e}"))?;
-        Ok(Self { conn, queue, state: State, child, sub, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., wanted: false, held: false, collapsed: false })
+        let overlay = Overlay::new(&globals, &qh, &conn, &compositor, &subcompositor, &child);
+        Ok(Self { conn, queue, state: State, child, sub, overlay, viewport, host, thread: Some(thread), rect: (0, 0, 16, 9), scale: 1., wanted: false, held: false, collapsed: false })
+    }
+
+    pub fn controls(&mut self, svg: Option<String>) {
+        let _ = self.queue.dispatch_pending(&mut self.state);
+        if let Some(layer) = &mut self.overlay {
+            layer.show(svg);
+        }
+    }
+
+    pub fn controls_size(&self) -> Option<(f32, f32, f32)> {
+        self.overlay.as_ref()?;
+        let scale = self.scale.max(1.);
+        Some(((self.rect.2 as f32 / scale).round(), (self.rect.3 as f32 / scale).round(), scale))
     }
 
     /// The handle the player starts and stops mpv through.
@@ -410,6 +429,7 @@ impl Drop for WaylandVideo {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.overlay.take();
         self.sub.destroy();
         self.child.destroy();
         let _ = self.conn.flush();

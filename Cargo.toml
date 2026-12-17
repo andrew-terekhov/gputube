@@ -31,6 +31,8 @@ libc = "=0.2.189"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+rustix = { version = "1", features = ["fs"] }
 # The video under Wayland: a subsurface of the app's window (src/platform/embed_wayland.rs), on the
 # connection gpui already has; EGL and libmpv are loaded at run time. All already dependencies of gpui.
 wayland-client = "0.31"

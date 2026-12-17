@@ -6,6 +6,20 @@ may add features or change behaviour, a patch bump (0.1.1) only fixes bugs.
 
 ## Unreleased
 
+### Changed
+- Compact Home now groups Shorts in a horizontal shelf. The Shorts tab follows YouTube's
+  recommended sequence. Swipe up to advance while watching a Short outside fullscreen.
+- Wayland touch controls use a separate compositor surface and leave space for the display
+  cutout in portrait fullscreen. The player animates between the video and its thumbnail.
+- Closing the mpv picture-in-picture window restores the embedded player at its last position.
+- Phones have separate Home recommendations, Shorts and Subscriptions. Swipe down on
+  embedded video to minimize and up on the mini-player to restore. Playback controls now
+  scale with the display and keep their positions in fullscreen. Progress updates separately.
+- Compact layout now groups personal sections under You and provides direct Search and
+  Minimize actions. Portrait cards have edge-to-edge previews, duration badges and channel
+  links. The mini-player shows progress. Touch playback has a central play/pause button
+  where space permits and a horizontally scrollable row of video actions.
+
 ### Added
 - Compact layout for phones: a window narrower than 600 px, lower than 500 px or more than
   1.2 times as tall as wide shows one page at a time (the list or the player) with the tabs as a bar at the bottom,
