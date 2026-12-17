@@ -22,7 +22,7 @@ use crate::{
     KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow,
     ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea, point, px,
+    StyleRefinement, Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px,
     size,
 };
 use collections::HashMap;
@@ -1058,6 +1058,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Let a horizontal left-button drag scroll this element after the click threshold.
+    fn drag_scroll_x(mut self) -> Self {
+        self.interactivity().drag_scroll_x = true;
+        self
+    }
+
     /// Set the overflow y to scroll.
     fn overflow_y_scroll(mut self) -> Self {
         self.interactivity().base_style.overflow.y = Some(Overflow::Scroll);
@@ -1490,6 +1496,7 @@ pub struct Interactivity {
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
+    pub(crate) drag_scroll_x: bool,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
@@ -2213,27 +2220,23 @@ impl Interactivity {
                     let mut captured_mouse_down = None;
                     let hitbox = hitbox.clone();
                     move |event: &MouseUpEvent, phase, window, cx| match phase {
-                        // Clear the pending mouse down during the capture phase,
-                        // so that it happens even if another event handler stops
-                        // propagation.
-                        DispatchPhase::Capture => {
-                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
+                        // Clear the press regardless of which element handles the release.
+                        DispatchPhase::Capture if event.button == MouseButton::Left => {
+                            let down = pending_mouse_down.borrow_mut().take();
+                            let had_press = down.is_some();
+                            captured_mouse_down = down.filter(|_| {
+                                !window.mouse_click_cancelled() && hitbox.is_hovered(window)
+                            });
+                            if had_press {
                                 window.refresh();
                             }
                         }
+                        DispatchPhase::Capture => {}
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
-                            if let Some(mouse_down) = captured_mouse_down.take() {
+                            if event.button == MouseButton::Left
+                                && let Some(mouse_down) = captured_mouse_down.take()
+                            {
                                 let mouse_click = ClickEvent::Mouse(MouseClickEvent {
                                     down: mouse_down,
                                     up: event.clone(),
@@ -2414,11 +2417,75 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            if self.drag_scroll_x && overflow.x == Overflow::Scroll {
+                let hitbox = hitbox.clone();
+                let offset = scroll_offset.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    let offset = offset.clone();
+                    let origin = event.position;
+                    let mut last = origin;
+                    let mut horizontal = None;
+                    window.capture_mouse_move(move |event, cx| {
+                        if horizontal.is_none() {
+                            let total = event.position - origin;
+                            if total.magnitude() <= 10. {
+                                return;
+                            }
+                            let x = f32::from(total.x).abs();
+                            let y = f32::from(total.y).abs();
+                            horizontal = if x > 1.2 * y {
+                                Some(true)
+                            } else if y > 1.2 * x {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                        }
+                        if horizontal == Some(true) {
+                            offset.borrow_mut().x += event.position.x - last.x;
+                            last = event.position;
+                            cx.notify(current_view);
+                            cx.stop_propagation();
+                        }
+                    });
+                });
+            }
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(line_height);
+                if event.touch_id.is_some() {
+                    let consumes_x = overflow.x == Overflow::Scroll && !delta.x.is_zero();
+                    let consumes_y = overflow.y == Overflow::Scroll && !delta.y.is_zero();
+                    if !matches!(event.touch_phase, TouchPhase::Started) || !(consumes_x || consumes_y) {
+                        return;
+                    }
+
+                    let offset = scroll_offset.clone();
+                    let scroll = move |event: &ScrollWheelEvent, _: &mut Window, cx: &mut App| {
+                        if !matches!(event.touch_phase, TouchPhase::Started | TouchPhase::Moved | TouchPhase::Momentum) {
+                            return;
+                        }
+                        let delta = event.delta.pixel_delta(line_height);
+                        let mut offset = offset.borrow_mut();
+                        if consumes_x {
+                            offset.x += delta.x;
+                        }
+                        if consumes_y {
+                            offset.y += delta.y;
+                        }
+                        cx.notify(current_view);
+                    };
+                    scroll(event, window, cx);
+                    window.capture_touch_scroll(event, true, scroll);
+                    cx.stop_propagation();
+                } else {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let delta = event.delta.pixel_delta(line_height);
 
                     let mut delta_x = Pixels::ZERO;
                     if overflow.x == Overflow::Scroll {

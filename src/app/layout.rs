@@ -15,9 +15,8 @@ impl GpuTube {
         let size = window.viewport_size();
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let compact = Self::compact_size(window);
-        if self.compact_transition.is_some()
-            && ((w - self.compact_w).abs() > 1. || (h - self.compact_h).abs() > 1.)
-        {
+        if (w - self.compact_w).abs() > 1. || (h - self.compact_h).abs() > 1. {
+            self.interrupt_player_gesture();
             self.compact_transition = None;
             self.sync_embed();
         }
@@ -27,7 +26,7 @@ impl GpuTube {
         let landscape = w > h;
         if self.landscape.is_some_and(|was| was != landscape) && (compact || self.auto_fullscreen) {
             let playing = self.state.is_some() && self.casting.is_none() && !self.pip;
-            if landscape && compact && self.compact_watch && playing && !self.fullscreen {
+            if landscape && compact && self.compact_watch && self.shorts.is_none() && playing && !self.fullscreen {
                 self.player.set_fullscreen(true);
                 self.auto_fullscreen = true;
             } else if !landscape && self.auto_fullscreen {
@@ -59,8 +58,11 @@ impl GpuTube {
         } else if compact {
             self.compact_watch = self.left_collapsed;
         }
-        let _ = self.compact_transition_rect();
-        if self.compact_transition.is_some() {
+        if self.fullscreen {
+            self.interrupt_player_gesture();
+            self.compact_transition = None;
+        }
+        if matches!(self.compact_transition, Some(CompactTransition::Settling { .. })) {
             window.request_animation_frame();
         }
     }
@@ -72,87 +74,81 @@ impl GpuTube {
 
     /// Compact layout: show the player page (`watch`) or the list.
     pub(crate) fn compact_page(&mut self, watch: bool) {
-        let mut animated = false;
-        if watch != self.compact_watch {
-            let now = Instant::now();
-            let can_animate = self.compact
-                && self.compact_tall()
-                && !self.fullscreen
-                && self.current.is_some()
-                && self.embed.is_some()
-                && self.embed_content_allowed();
-            if can_animate {
-                animated = true;
-                let from = self.compact_transition
-                    .and_then(|transition| transition.rect(now))
-                    .unwrap_or_else(|| self.compact_video_rect(self.compact_watch));
-                let to = self.compact_video_rect(watch);
-                self.compact_transition = Some(CompactTransition { from, to, started: now });
-                // Expanding from the mini-player starts with mpv hidden. Hold its old full-size
-                // surface until the first animation canvas has placed it at the thumbnail.
-                if watch {
-                    if let Some(embed) = &self.embed {
-                        let mut embed = embed.borrow_mut();
-                        embed.resized();
-                        embed.set_visible(false);
-                    }
-                }
-            } else {
-                self.compact_transition = None;
-            }
-        }
+        let from = self.compact_progress();
+        self.interrupt_player_gesture();
+        self.settle_compact_page(watch, from, 0.);
+    }
+
+    pub(crate) fn settle_compact_page(&mut self, watch: bool, from: f32, velocity: f32) {
+        let to = if watch { 0. } else { 1. };
+        let distance = (to - from).abs();
         self.compact_watch = watch;
         self.left_collapsed = watch;
         self.right_collapsed = !watch;
-        if !animated {
+        self.compact_transition = if distance > 0.001 && self.compact && !self.fullscreen && self.current.is_some() {
+            let pixels = distance * self.compact_drag_distance(0.5);
+            let seconds = (pixels / velocity.abs().max(1700.)).clamp(0.08, 0.32);
+            Some(CompactTransition::Settling { from, to, started: Instant::now(), duration: Duration::from_secs_f32(seconds) })
+        } else {
+            None
+        };
+        self.sync_embed();
+    }
+
+    pub(crate) fn compact_watch_video_height(&self) -> f32 {
+        if self.current.as_ref().is_some_and(|video| video.short) {
+            (self.compact_w * 16. / 9.).min(self.compact_h - 300.).max(self.compact_w * 9. / 16.).round()
+        } else {
+            (self.compact_w * 9. / 16.).round()
+        }
+    }
+
+    pub(crate) fn compact_video_rect(&self, watch: bool) -> CompactVideoRect {
+        if watch {
+            let (w, h) = if self.compact_tall() {
+                (self.compact_w, self.compact_watch_video_height())
+            } else {
+                (self.compact_w * 0.6, (self.compact_h - COMPACT_NAV_H).max(0.))
+            };
+            CompactVideoRect { x: 0., y: 0., w, h }
+        } else {
+            let edge = 10.;
+            let w = (self.compact_w * 0.49).min((self.compact_w - edge * 2.).max(0.));
+            let h = (w * 9. / 16.).min((self.compact_h - COMPACT_NAV_H - MINI_CONTROL_H - edge * 2.).max(0.));
+            CompactVideoRect {
+                x: self.compact_w - w - edge,
+                y: (self.compact_h - COMPACT_NAV_H - MINI_CONTROL_H - edge - h).max(0.),
+                w,
+                h,
+            }
+        }
+    }
+
+    pub(crate) fn compact_drag_distance(&self, anchor: f32) -> f32 {
+        let watch = self.compact_video_rect(true);
+        let mini = self.compact_video_rect(false);
+        (mini.y + anchor * (mini.h - watch.h)).max(80.)
+    }
+
+    pub(crate) fn compact_progress(&self) -> f32 {
+        self.compact_transition
+            .and_then(|transition| transition.progress(Instant::now()))
+            .unwrap_or(if self.compact_watch { 0. } else { 1. })
+    }
+
+    pub(crate) fn compact_transition_progress(&mut self) -> Option<f32> {
+        let progress = self.compact_transition?.progress(Instant::now());
+        if progress.is_none() {
+            self.compact_transition = None;
             self.sync_embed();
         }
+        progress
     }
 
-    fn compact_video_rect(&self, watch: bool) -> CompactVideoRect {
-        if watch {
-            let h = if self.current.as_ref().is_some_and(|video| video.short) {
-                (self.compact_w * 16. / 9.)
-                    .min(self.compact_h - 300.)
-                    .max(self.compact_w * 9. / 16.)
-            } else {
-                (self.compact_w * 9. / 16.).round()
-            };
-            CompactVideoRect {
-                x: 0.,
-                y: 0.,
-                w: self.compact_w,
-                h: h.round(),
-            }
-        } else {
-            // The mini-player's 71×40 thumbnail is centered in its 56 px bar, with 12 px
-            // horizontal padding; the 56 px navigation bar sits immediately beneath it.
-            CompactVideoRect {
-                x: 12.,
-                y: self.compact_h - 2. * 56. + 8.,
-                w: 71.,
-                h: 40.,
-            }
-        }
-    }
-
-    /// The rectangle to use for the moving video overlay this frame. Also expires the transition
-    /// and restores normal embedded-video visibility when it reaches its destination.
-    pub(crate) fn compact_transition_rect(&mut self) -> Option<CompactVideoRect> {
-        if self.fullscreen || !self.compact || !self.compact_tall() {
-            if self.compact_transition.take().is_some() {
-                self.sync_embed();
-            }
-            return None;
-        }
-        let transition = self.compact_transition?;
-        match transition.rect(Instant::now()) {
-            Some(rect) => Some(rect),
-            None => {
-                self.compact_transition = None;
-                self.sync_embed();
-                None
-            }
+    pub(crate) fn interrupt_player_gesture(&mut self) {
+        if let Some(gesture) = &mut self.player_gesture {
+            gesture.target = PlayerGestureTarget::Blocked;
+            gesture.tap_cancelled = true;
         }
     }
 

@@ -240,6 +240,7 @@ impl PlatformInput {
                         ),
                         delta,
                         touch_phase: phase,
+                        touch_id: None,
                         modifiers: read_modifiers(native_event),
                     })
                 }),

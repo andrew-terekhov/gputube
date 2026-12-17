@@ -202,6 +202,7 @@ pub(crate) struct WaylandClientState {
     wl_touch: Option<wl_touch::WlTouch>,
     touch: Option<TouchContact>,
     touch_generation: u64,
+    touch_fling: Option<(WaylandWindowStatePtr, Point<Pixels>)>,
     last_tap: Option<(Instant, Point<Pixels>, usize)>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -615,6 +616,7 @@ impl WaylandClient {
             wl_touch: None,
             touch: None,
             touch_generation: 0,
+            touch_fling: None,
             last_tap: None,
             loop_handle: handle.clone(),
             enter_token: None,
@@ -1198,6 +1200,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 }
             } else if let Some(wl_touch) = state.wl_touch.take() {
                 wl_touch.release();
+                let ending = cancel_touch(&mut state);
+                drop(state);
+                ending.send();
             }
         }
     }
@@ -1208,6 +1213,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 // click, moved it scrolls the view under it, and a fling keeps scrolling and slows down.
 /// How far a finger may move and still tap, in logical pixels.
 const TOUCH_SLOP: f32 = 10.;
+const TOUCH_AXIS_RATIO: f32 = 1.2;
 const LONG_PRESS: Duration = Duration::from_millis(500);
 /// Taps this close (logical pixels) and within DOUBLE_CLICK_INTERVAL count as a double click.
 const DOUBLE_TAP_DISTANCE: f32 = 24.;
@@ -1219,14 +1225,30 @@ const FLING_MIN: f32 = 0.3;
 const FLING_MAX: f32 = 8.;
 const FLING_STOP: f32 = 0.02;
 
+#[derive(Clone, Copy, Debug)]
+enum TouchAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl TouchAxis {
+    fn project(self, delta: Point<Pixels>) -> Point<Pixels> {
+        match self {
+            Self::Horizontal => point(delta.x, px(0.)),
+            Self::Vertical => point(px(0.), delta.y),
+        }
+    }
+}
+
 pub(crate) struct TouchContact {
     id: i32,
     window: WaylandWindowStatePtr,
     start: Point<Pixels>,
     position: Point<Pixels>,
-    scrolling: bool,
+    axis: Option<TouchAxis>,
+    moved: bool,
     long_pressed: bool,
-    /// The compositor's event times (ms) and positions over the last 100 ms, for the fling's speed.
+    /// The compositor's event times (ms) and positions over the last 100 ms.
     samples: VecDeque<(u32, Point<Pixels>)>,
 }
 
@@ -1236,12 +1258,11 @@ fn touch_click(
     position: Point<Pixels>,
     click_count: usize,
     modifiers: Modifiers,
+    generation: u64,
 ) {
-    window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
-        position,
-        pressed_button: None,
-        modifiers,
-    }));
+    if !emit_touch_scroll(window, generation, position, TouchPhase::Tapped, Point::default(), modifiers) {
+        return;
+    }
     window.handle_input(PlatformInput::MouseDown(MouseDownEvent {
         button,
         position,
@@ -1257,22 +1278,73 @@ fn touch_click(
     }));
 }
 
-/// Keep scrolling after the finger left at `velocity` (px/ms), slowing down; a new touch stops it.
+fn emit_touch_scroll(
+    window: &WaylandWindowStatePtr,
+    id: u64,
+    position: Point<Pixels>,
+    phase: TouchPhase,
+    delta: Point<Pixels>,
+    modifiers: Modifiers,
+) -> bool {
+    if crate::window::gesture_debug() && !matches!(phase, TouchPhase::Moved | TouchPhase::Momentum) {
+        eprintln!("gputube: touch {id} {phase:?} origin={position:?} delta={delta:?}");
+    }
+    window.handle_touch_scroll(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(delta),
+        modifiers,
+        touch_phase: phase,
+        touch_id: Some(id),
+    })
+}
+
+struct TouchEnding {
+    target: Option<(WaylandWindowStatePtr, Point<Pixels>, TouchPhase)>,
+    id: u64,
+    modifiers: Modifiers,
+}
+
+impl TouchEnding {
+    fn send(self) {
+        if let Some((window, position, phase)) = self.target {
+            emit_touch_scroll(&window, self.id, position, phase, Point::default(), self.modifiers);
+        }
+    }
+}
+
+fn cancel_touch(state: &mut WaylandClientState) -> TouchEnding {
+    let target = state
+        .touch
+        .take()
+        .map(|touch| (touch.window, touch.start, TouchPhase::Cancelled))
+        .or_else(|| {
+            state
+                .touch_fling
+                .take()
+                .map(|(window, position)| (window, position, TouchPhase::MomentumEnded))
+        });
+    let id = state.touch_generation;
+    state.touch_generation += 1;
+    TouchEnding { target, id, modifiers: state.modifiers }
+}
+
+/// Keep scrolling after the finger left at `velocity` (px/ms), slowing down.
 fn start_fling(
     state: &mut WaylandClientState,
     window: WaylandWindowStatePtr,
     position: Point<Pixels>,
-    velocity: (f32, f32),
-) {
-    let speed = velocity.0.hypot(velocity.1);
+    velocity: Point<Pixels>,
+) -> bool {
+    let speed = f32::from(velocity.x).hypot(f32::from(velocity.y));
     if speed < FLING_MIN {
-        return;
+        return false;
     }
     let cap = (FLING_MAX / speed).min(1.);
-    let mut v = (velocity.0 * cap, velocity.1 * cap);
+    let mut v = (f32::from(velocity.x) * cap, f32::from(velocity.y) * cap);
     let generation = state.touch_generation;
     let mut last = Instant::now();
-    state
+    let target = (window.clone(), position);
+    let started = state
         .loop_handle
         .insert_source(Timer::from_duration(FLING_FRAME), move |_, _, this| {
             let client = this.get_client();
@@ -1289,19 +1361,22 @@ fn start_fling(
             let delta = point(px(v.0 * dt), px(v.1 * dt));
             let keep = FLING_DECAY.powf(dt);
             v = (v.0 * keep, v.1 * keep);
-            window.handle_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
-                position,
-                delta: ScrollDelta::Pixels(delta),
-                modifiers,
-                touch_phase: TouchPhase::Moved,
-            }));
+            emit_touch_scroll(&window, generation, position, TouchPhase::Momentum, delta, modifiers);
             if v.0.hypot(v.1) < FLING_STOP {
+                client.borrow_mut().touch_fling = None;
+                emit_touch_scroll(
+                    &window, generation, position, TouchPhase::MomentumEnded, Point::default(), modifiers,
+                );
                 TimeoutAction::Drop
             } else {
                 TimeoutAction::ToDuration(FLING_FRAME)
             }
         })
-        .ok();
+        .is_ok();
+    if started {
+        state.touch_fling = Some(target);
+    }
+    started
 }
 
 impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
@@ -1332,8 +1407,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                     return;
                 };
                 state.serial_tracker.update(SerialKind::MousePress, serial);
-                // Stops a fling and any older long-press timer.
-                state.touch_generation += 1;
+                let ending = cancel_touch(&mut state);
                 let generation = state.touch_generation;
                 let position = point(px(x as f32), px(y as f32));
                 state.touch = Some(TouchContact {
@@ -1341,7 +1415,8 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                     window: window.clone(),
                     start: position,
                     position,
-                    scrolling: false,
+                    axis: None,
+                    moved: false,
                     long_pressed: false,
                     samples: VecDeque::from([(time, position)]),
                 });
@@ -1354,17 +1429,21 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                             return TimeoutAction::Drop;
                         }
                         let modifiers = state.modifiers;
-                        let Some(touch) = state.touch.as_mut().filter(|t| !t.scrolling) else {
+                        let Some(touch) = state.touch.as_mut().filter(|t| !t.moved) else {
                             return TimeoutAction::Drop;
                         };
                         touch.long_pressed = true;
-                        let (window, position) = (touch.window.clone(), touch.position);
+                        let (window, position) = (touch.window.clone(), touch.start);
                         drop(state);
-                        touch_click(&window, MouseButton::Right, position, 1, modifiers);
+                        touch_click(&window, MouseButton::Right, position, 1, modifiers, generation);
                         TimeoutAction::Drop
                     })
                     .ok();
                 drop(state);
+                ending.send();
+                emit_touch_scroll(
+                    &window, generation, position, TouchPhase::Pressed, Point::default(), modifiers,
+                );
                 // Hover follows the finger, as it would the pointer.
                 window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
                     position,
@@ -1373,90 +1452,106 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                 }));
             }
             wl_touch::Event::Motion { time, id, x, y } => {
-                let Some(touch) = state.touch.as_mut().filter(|t| t.id == id) else {
+                let generation = state.touch_generation;
+                let Some(touch) = state.touch.as_mut().filter(|t| t.id == id && !t.long_pressed) else {
                     return;
                 };
                 let position = point(px(x as f32), px(y as f32));
-                let mut delta = point(position.x - touch.position.x, position.y - touch.position.y);
+                let mut delta = position - touch.position;
                 touch.position = position;
-                // GPUTUBE: Keep touch scroll routed to the element where the finger went down. If this
-                // followed the finger, a quick swipe would leave a short control (such as the
-                // mini-player bar) before it had received enough deltas to recognize the swipe.
-                let scroll_origin = touch.start;
-                let phase = if touch.scrolling { TouchPhase::Moved } else { TouchPhase::Started };
                 touch.samples.push_back((time, position));
-                while touch
-                    .samples
-                    .front()
-                    .is_some_and(|(t, _)| time.wrapping_sub(*t) > 100)
-                {
+                while touch.samples.front().is_some_and(|(t, _)| time.wrapping_sub(*t) > 100) {
                     touch.samples.pop_front();
                 }
-                if !touch.scrolling && !touch.long_pressed {
-                    let (dx, dy) = (
-                        f32::from(position.x - touch.start.x),
-                        f32::from(position.y - touch.start.y),
-                    );
+
+                let (axis, phase) = if let Some(axis) = touch.axis {
+                    (axis, TouchPhase::Moved)
+                } else {
+                    let total = position - touch.start;
+                    let dx = f32::from(total.x).abs();
+                    let dy = f32::from(total.y).abs();
                     if dx.hypot(dy) <= TOUCH_SLOP {
                         return;
                     }
-                    // Scroll the whole way from where the finger came down.
-                    touch.scrolling = true;
-                    delta = point(px(dx), px(dy));
-                }
-                if !touch.scrolling {
-                    return;
-                }
+                    touch.moved = true;
+                    let axis = if dx > TOUCH_AXIS_RATIO * dy {
+                        TouchAxis::Horizontal
+                    } else if dy > TOUCH_AXIS_RATIO * dx {
+                        TouchAxis::Vertical
+                    } else {
+                        return;
+                    };
+                    if crate::window::gesture_debug() {
+                        eprintln!("gputube: touch {generation} axis={axis:?}");
+                    }
+                    touch.axis = Some(axis);
+                    delta = total;
+                    (axis, TouchPhase::Started)
+                };
                 let window = touch.window.clone();
+                let origin = touch.start;
+                if matches!(phase, TouchPhase::Started) {
+                    state.last_tap = None;
+                }
                 drop(state);
-                window.handle_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
-                    position: scroll_origin,
-                    delta: ScrollDelta::Pixels(delta),
-                    modifiers,
-                    touch_phase: phase,
-                }));
+                emit_touch_scroll(&window, generation, origin, phase, axis.project(delta), modifiers);
             }
             wl_touch::Event::Up { time, id, .. } => {
-                if !state.touch.as_ref().is_some_and(|t| t.id == id) {
-                    return;
-                }
-                let Some(touch) = state.touch.take() else {
+                let Some(touch) = state.touch.take_if(|touch| touch.id == id) else {
                     return;
                 };
-                if touch.scrolling {
-                    // Speed over the last 100 ms of moving; none if the finger stopped first.
-                    if let (Some((t0, p0)), Some((t1, p1))) =
-                        (touch.samples.front(), touch.samples.back())
+                let generation = state.touch_generation;
+                if let Some(axis) = touch.axis {
+                    drop(state);
+                    let momentum = emit_touch_scroll(
+                        &touch.window, generation, touch.start, TouchPhase::Ended, Point::default(), modifiers,
+                    );
+                    if momentum
+                        && let (Some((t0, p0)), Some((t1, p1))) = (touch.samples.front(), touch.samples.back())
                     {
                         let span = t1.wrapping_sub(*t0) as f32;
                         if span > 0. && time.wrapping_sub(*t1) < 50 {
-                            let velocity = (
-                                f32::from(p1.x - p0.x) / span,
-                                f32::from(p1.y - p0.y) / span,
-                            );
-                            start_fling(&mut state, touch.window, touch.start, velocity);
+                            let displacement = *p1 - *p0;
+                            let velocity = axis.project(point(displacement.x / span, displacement.y / span));
+                            let mut state = client.borrow_mut();
+                            if state.touch_generation == generation
+                                && start_fling(&mut state, touch.window.clone(), touch.start, velocity)
+                            {
+                                return;
+                            }
                         }
                     }
+                    emit_touch_scroll(
+                        &touch.window, generation, touch.start, TouchPhase::MomentumEnded, Point::default(), modifiers,
+                    );
+                } else if touch.moved {
+                    state.last_tap = None;
+                    drop(state);
+                    emit_touch_scroll(
+                        &touch.window, generation, touch.start, TouchPhase::Cancelled, Point::default(), modifiers,
+                    );
                 } else if !touch.long_pressed {
                     let count = match state.last_tap {
                         Some((at, last, n))
                             if at.elapsed() < DOUBLE_CLICK_INTERVAL
-                                && f32::from(last.x - touch.position.x)
-                                    .hypot(f32::from(last.y - touch.position.y))
+                                && f32::from(last.x - touch.start.x)
+                                    .hypot(f32::from(last.y - touch.start.y))
                                     < DOUBLE_TAP_DISTANCE =>
                         {
                             n + 1
                         }
                         _ => 1,
                     };
-                    state.last_tap = Some((Instant::now(), touch.position, count));
+                    state.last_tap = Some((Instant::now(), touch.start, count));
                     drop(state);
-                    touch_click(&touch.window, MouseButton::Left, touch.position, count, modifiers);
+                    touch_click(&touch.window, MouseButton::Left, touch.start, count, modifiers, generation);
                 }
             }
             wl_touch::Event::Cancel => {
-                state.touch = None;
-                state.touch_generation += 1;
+                let ending = cancel_touch(&mut state);
+                state.last_tap = None;
+                drop(state);
+                ending.send();
             }
             _ => {}
         }
@@ -2071,6 +2166,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 delta: ScrollDelta::Pixels(continuous),
                                 modifiers: state.modifiers,
                                 touch_phase: TouchPhase::Moved,
+                                touch_id: None,
                             });
                             drop(state);
                             window.handle_input(input);
@@ -2083,6 +2179,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             delta: ScrollDelta::Lines(discrete),
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
+                            touch_id: None,
                         });
                         drop(state);
                         window.handle_input(input);

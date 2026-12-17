@@ -677,35 +677,76 @@ pub fn recommendations(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), St
         on, |out| list(cfg, ":ytrec", 60, out))
 }
 
-/// Use the actual Shorts sequence. If unavailable, keep only the current account's Home Shorts.
-pub fn shorts_feed(cfg: &Config, on: &mut dyn FnMut(Video)) -> Result<(), String> {
-    let ids = match any_account(cfg, |a| a.shorts_sequence()) {
-        Err(e) if e == crate::backend::account::SIGNED_OUT => return Err(e),
-        Ok(ids) if !ids.is_empty() => ids,
-        _ => return any_account(cfg, |a| a.browse_videos("FEwhat_to_watch", 100, &mut |v| {
-            if v.short { on(v); }
-        })).map(|_| ()),
-    };
-    // Only public metadata goes through oEmbed. Keep the sequence order and bound concurrency.
-    for batch in ids.chunks(4) {
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = batch.iter().map(|id| scope.spawn(move || {
-                let url = format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}");
-                let meta = crate::backend::http::agent().get(&url).timeout(std::time::Duration::from_secs(5))
-                    .call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()).unwrap_or_default();
-                Video {
-                    id: id.clone(), short: true, live: false, watched: None, duration: None, views: None,
-                    title: meta["title"].as_str().unwrap_or("Shorts").to_string(),
-                    channel: meta["author_name"].as_str().map(str::to_owned),
-                    channel_url: meta["author_url"].as_str().map(str::to_owned),
-                }
-            })).collect();
-            for job in jobs {
-                if let Ok(v) = job.join() { on(v); }
-            }
-        });
+#[derive(Clone)]
+pub(crate) struct ShortsCursor {
+    account: Account,
+    pub(crate) token: String,
+}
+
+pub(crate) struct ShortsPage {
+    pub(crate) videos: Vec<Video>,
+    pub(crate) next: Option<ShortsCursor>,
+}
+
+fn shorts_page(account: &Account, page: crate::backend::account::ReelPage) -> ShortsPage {
+    ShortsPage {
+        videos: page.ids.into_iter().map(|id| Video {
+            id, title: String::new(), short: true, channel: None, channel_url: None,
+            duration: None, views: None, watched: None, live: false,
+        }).collect(),
+        next: page.next.map(|token| ShortsCursor { account: account.clone(), token }),
     }
-    Ok(())
+}
+
+/// Return the seed as soon as its ID is available. If the sequence is unavailable,
+/// retain the current account's Home Shorts as a fallback.
+pub(crate) fn shorts_start(cfg: &Config) -> Result<ShortsPage, String> {
+    let start = std::time::Instant::now();
+    let result = any_account(cfg, |account| account.shorts_start()
+        .map(|page| shorts_page(account, page)));
+    let result = match result {
+        Err(err) if err == crate::backend::account::SIGNED_OUT => Err(err),
+        Ok(page) if !page.videos.is_empty() || page.next.is_some() => Ok(page),
+        _ => any_account(cfg, |account| {
+            let mut videos = Vec::new();
+            account.browse_videos("FEwhat_to_watch", 100, &mut |video| {
+                if video.short {
+                    videos.push(video);
+                }
+            })?;
+            Ok(ShortsPage { videos, next: None })
+        }),
+    };
+    timing("Shorts seed", start);
+    result
+}
+
+pub(crate) fn shorts_more(cursor: &ShortsCursor) -> Result<ShortsPage, String> {
+    let start = std::time::Instant::now();
+    let result = cursor.account.shorts_more(&cursor.token)
+        .map(|page| shorts_page(&cursor.account, page));
+    timing("Shorts continuation", start);
+    result
+}
+
+/// Batch size is bounded by the caller. A failed metadata lookup leaves the
+/// original placeholder and never changes queue order.
+pub(crate) fn shorts_metadata(ids: &[String]) -> Vec<Video> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = ids.iter().map(|id| scope.spawn(move || {
+            let url = format!("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={id}");
+            let meta: serde_json::Value = crate::backend::http::agent().get(&url)
+                .timeout(std::time::Duration::from_secs(5))
+                .call().ok()?.into_json().ok()?;
+            Some(Video {
+                id: id.clone(), short: true, live: false, watched: None, duration: None, views: None,
+                title: meta["title"].as_str()?.to_owned(),
+                channel: meta["author_name"].as_str().map(str::to_owned),
+                channel_url: meta["author_url"].as_str().map(str::to_owned),
+            })
+        })).collect();
+        jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
+    })
 }
 
 /// Fallback "recommendations" without login: latest uploads of the given channel.

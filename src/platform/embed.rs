@@ -6,8 +6,10 @@
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
+use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
+#[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
@@ -90,6 +92,15 @@ impl X11Video {
             self.collapsed = collapsed;
             self.apply();
         }
+    }
+
+    fn set_input_passthrough(&self, passthrough: bool) {
+        if passthrough {
+            let _ = self.conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.child, 0, 0, &[]);
+        } else {
+            let _ = self.conn.shape_mask(SO::SET, SK::INPUT, self.child, 0, 0, x11rb::NONE);
+        }
+        let _ = self.conn.flush();
     }
 
     /// Where the video area starts, in device pixels relative to the app's window.
@@ -624,6 +635,14 @@ impl Embed {
         #[cfg(target_os = "linux")]
         if let Self::Wayland(v) = self {
             v.resized();
+        }
+    }
+
+    /// Shorts gestures are handled by the app instead of mpv's X11 child window.
+    #[cfg(target_os = "linux")]
+    pub fn set_input_passthrough(&self, passthrough: bool) {
+        if let Self::X11(video) = self {
+            video.set_input_passthrough(passthrough);
         }
     }
 

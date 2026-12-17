@@ -394,6 +394,7 @@ impl GpuTube {
             let (icon, tooltip) = if in_up_next { ("close", "Remove from Up next") } else { ("add", "Add to Up next") };
             div()
                 .id("row-action")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex_none()
                 .p(px(6.))
                 .rounded_md()
@@ -412,6 +413,7 @@ impl GpuTube {
             let v = video.clone();
             div()
                 .id("row-later")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex_none()
                 .p(px(6.))
                 .rounded_md()
@@ -430,6 +432,7 @@ impl GpuTube {
             let v = video.clone();
             div()
                 .id("row-remove")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex_none()
                 .p(px(6.))
                 .rounded_md()
@@ -448,6 +451,7 @@ impl GpuTube {
             let id = video.id.clone();
             div()
                 .id("row-forget")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex_none()
                 .p(px(6.))
                 .rounded_md()
@@ -499,7 +503,7 @@ impl GpuTube {
         let menu_queue = queue.clone();
         let hover_id = video.id.clone();
         div()
-            .id(id)
+            .id((id.into(), video.id.clone()))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.prefetch_hover(&hover_id, *hovered, cx)))
             .on_mouse_down(
                 MouseButton::Right,
@@ -599,7 +603,7 @@ impl GpuTube {
                 div().size(px(36.)).rounded_full().bg(themed(HOVER)).flex().items_center().justify_center()
                     .child(group.title.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element()
             };
-            div().id("card-channel").flex_none().p_1().child(portrait)
+            div().id("card-channel").block_mouse_except_scroll().flex_none().p_1().child(portrait)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.searching = false;
@@ -609,7 +613,7 @@ impl GpuTube {
         let (title, _) = self.shown_title(&video, cx);
         let (menu_video, menu_queue) = (video.clone(), queue.clone());
         div()
-            .id(id)
+            .id((id.into(), video.id.clone()))
             .w_full()
             .h(px(self.card_h()))
             .overflow_hidden()
@@ -658,6 +662,7 @@ impl GpuTube {
                     .child(
                         div()
                             .id("row-more")
+                            .block_mouse_except_scroll()
                             .flex_none()
                             .p(px(12.))
                             .rounded_md()
@@ -670,7 +675,9 @@ impl GpuTube {
             )
             .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| {
                 this.play(video.clone(), Some(queue.clone()), cx);
-                this.compact_page(true);
+                if this.shorts.is_none() {
+                    this.compact_page(true);
+                }
                 cx.notify();
             })
     }
@@ -778,16 +785,72 @@ impl GpuTube {
         }
     }
 
+    fn cached_home_shorts(&self) -> Vec<Video> {
+        if !self.compact || !self.settings.shorts {
+            return Vec::new();
+        }
+        let mut videos = self.wanted(self.shorts_feed.items().to_vec());
+        videos.retain(|video| video.short);
+        videos
+    }
+
     /// Insert one virtualized shelf in the feed, so it scrolls offscreen with the videos.
     fn recommendation_list(&mut self, id: &'static str, videos: &[Video], left: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
-        if !self.compact || !self.settings.shorts || !videos.iter().any(|v| v.short) {
+        let compact_home = self.compact && id == "home";
+        if !compact_home && (!self.compact || !self.settings.shorts || !videos.iter().any(|v| v.short)) {
             return self.video_list(id, videos, left, cx);
         }
-        let (shorts, regular): (Vec<_>, Vec<_>) = self.wanted(videos.to_vec()).into_iter().partition(|v| v.short);
+
+        let (mut shorts, regular): (Vec<_>, Vec<_>) = self.wanted(videos.to_vec()).into_iter().partition(|v| v.short);
+        let shelf = regular.len().min(1);
+        if compact_home {
+            let regular_ids: HashSet<_> = regular.iter().map(|video| video.id.as_str()).collect();
+            let mut seen = HashSet::new();
+            if !self.settings.shorts {
+                shorts.clear();
+            }
+            shorts.retain(|video| !regular_ids.contains(video.id.as_str()) && seen.insert(video.id.clone()));
+            if shorts.is_empty() {
+                shorts = self.cached_home_shorts();
+                shorts.retain(|video| !regular_ids.contains(video.id.as_str()) && seen.insert(video.id.clone()));
+            }
+            let shelf_row = (!shorts.is_empty()).then_some(shelf);
+
+            // Splice at the shelf's actual position so the same regular row stays
+            // under the reader when the fallback becomes available.
+            let old_shelf = std::mem::replace(&mut self.home_shorts_row, shelf_row);
+            match (old_shelf, shelf_row) {
+                (Some(old), Some(new)) if old < new => self.home_list.splice(old..old, new - old),
+                (Some(old), Some(new)) if new < old => self.home_list.splice(new..old, 0),
+                (Some(old), None) => self.home_list.splice(old..old + 1, 0),
+                _ => {}
+            }
+            let count = regular.len() + usize::from(old_shelf.is_some() && shelf_row.is_some());
+            let old = self.home_list.item_count();
+            if count > old {
+                self.home_list.splice(old..old, count - old);
+            } else if count < old {
+                self.home_list.splice(count..old, 0);
+            }
+            if old_shelf.is_none() && let Some(row) = shelf_row {
+                self.home_list.splice(row..row, 1);
+            }
+
+            let regular: Arc<[Video]> = regular.into();
+            let shorts: Arc<[Video]> = shorts.into();
+            let watched = self.watched_ids();
+            return list(self.home_list.clone(), cx.processor(move |this, row: usize, _, cx| {
+                if shelf_row == Some(row) {
+                    return this.home_shorts(&shorts, cx);
+                }
+                let index = row - usize::from(shelf_row.is_some_and(|shelf| row > shelf));
+                this.video_row(index, regular[index].clone(), regular.clone(), watched.contains(&regular[index].id),
+                    false, this.vim_selected(index), None, false, cx).into_any_element()
+            })).flex_1().into_any_element();
+        }
         let regular: Arc<[Video]> = regular.into();
         let shorts: Arc<[Video]> = shorts.into();
         let watched = self.watched_ids();
-        let shelf = regular.len().min(1);
         uniform_list(id, regular.len() + usize::from(!shorts.is_empty()), cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
             range.map(|row| {
                 if row == shelf && !shorts.is_empty() {
@@ -806,17 +869,15 @@ impl GpuTube {
         let titles = row_height > 215.;
         let height = (row_height - if titles { 90. } else { 42. }).max(50.);
         let width = (height * 0.62).round();
-        let mut cards = div().id("recommendation-shorts-scroll").flex().gap_2().px_2().overflow_x_scroll();
+        let mut cards = div().id("recommendation-shorts-scroll").flex().gap_2().px_2().overflow_x_scroll().drag_scroll_x();
         for (index, video) in shorts.iter().take(12).cloned().enumerate() {
             let thumb = self.video_thumb(&video, width, height, px(10.), cx);
             let queue = shorts.clone();
-            cards = cards.child(div().id(("recommendation-short", index)).flex_none().w(px(width)).cursor_pointer()
+            cards = cards.child(div().id((ElementId::from(("recommendation-short", index)), video.id.clone())).flex_none().w(px(width)).cursor_pointer()
                 .child(thumb)
                 .when(titles, |d| d.child(div().pt_1().text_sm().line_clamp(2).child(video.title.clone())))
                 .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| {
-                    this.play(video.clone(), Some(queue.clone()), cx);
-                    this.compact_page(true);
-                    cx.notify();
+                    this.open_short(video.clone(), &queue, cx);
                 }));
         }
         div().h(px(row_height)).overflow_hidden()
@@ -826,10 +887,96 @@ impl GpuTube {
             .child(cards).into_any_element()
     }
 
+    fn page_home_shorts(&mut self, step: isize, pages: usize, cx: &mut Context<Self>) {
+        self.home_shorts_page = self.home_shorts_page.min(pages - 1).saturating_add_signed(step).min(pages - 1);
+        cx.notify();
+    }
+
+    fn home_shorts(&mut self, shorts: &Arc<[Video]>, cx: &mut Context<Self>) -> AnyElement {
+        let pages = shorts.len().div_ceil(4);
+        let page = self.home_shorts_page.min(pages - 1);
+        self.home_shorts_page = page;
+        let width = ((self.compact_w - 32.) / 2.).clamp(50., 220.);
+        let height = (width * 1.55).round();
+        let title = div().flex().items_center().h(px(48.)).gap_2()
+            .child(svg().path(icons::path("shorts")).size(px(22.)).text_color(themed(ACCENT)))
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("Shorts"));
+        let mut shelf = div().id("home-shorts").flex().flex_col().gap_2().px_3().pb_3().child(title);
+        let first = page * 4;
+        let last = (first + 4).min(shorts.len());
+        for (row, chunk) in shorts[first..last].chunks(2).enumerate() {
+            let mut line = div().flex().gap_2();
+            for (column, video) in chunk.iter().enumerate() {
+                let video = video.clone();
+                let thumb = self.video_thumb(&video, width, height, px(10.), cx);
+                let queue = shorts.clone();
+                let title = if video.title.is_empty() { "Short".into() } else { video.title.clone() };
+                let card = ElementId::from(("home-short", page * 4 + row * 2 + column));
+                line = line.child(div().id((card, video.id.clone()))
+                    .w(px(width)).cursor_pointer().child(thumb)
+                    .child(div().h(px(38.)).pt_1().text_sm().line_clamp(2).child(title))
+                    .on_click_hinted(&self.hint_reg(), cx, move |this, _, _, cx| this.open_short(video.clone(), &queue, cx)));
+            }
+            shelf = shelf.child(line);
+        }
+        if pages > 1 {
+            shelf = shelf
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                    this.home_shorts_gesture = Default::default();
+                    this.home_shorts_gesture.mouse_start = Some(event.position);
+                }))
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                    let gesture = &mut this.home_shorts_gesture;
+                    let Some(start) = gesture.mouse_start.filter(|_| event.dragging()) else { return };
+                    let dx = f32::from(event.position.x - start.x);
+                    let dy = f32::from(event.position.y - start.y);
+                    if !gesture.moved && dx.abs().max(dy.abs()) > 8. {
+                        gesture.moved = true;
+                        gesture.horizontal = dx.abs() > dy.abs();
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    let gesture = std::mem::take(&mut this.home_shorts_gesture);
+                    if let Some(start) = gesture.mouse_start.filter(|_| gesture.horizontal) {
+                        let dx = f32::from(event.position.x - start.x);
+                        if dx.abs() >= 40. {
+                            this.page_home_shorts(if dx < 0. { 1 } else { -1 }, pages, cx);
+                        }
+                    }
+                }))
+                .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(px(1.));
+                    let Some(id) = event.touch_id.filter(|_| matches!(event.touch_phase, gpui::TouchPhase::Started)
+                        && delta.x.abs() > delta.y.abs()) else { return };
+                    this.home_shorts_gesture.touch_id = Some(id);
+                    this.home_shorts_gesture.distance = f32::from(delta.x);
+                    window.capture_touch_scroll(event, false, cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                        if this.home_shorts_gesture.touch_id != Some(id) {
+                            return;
+                        }
+                        match event.touch_phase {
+                            gpui::TouchPhase::Moved => this.home_shorts_gesture.distance += f32::from(event.delta.pixel_delta(px(1.)).x),
+                            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                                let gesture = std::mem::take(&mut this.home_shorts_gesture);
+                                if this.shorts.is_none() && matches!(event.touch_phase, gpui::TouchPhase::Ended) && gesture.distance.abs() >= 40. {
+                                    this.page_home_shorts(if gesture.distance < 0. { 1 } else { -1 }, pages, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }));
+                    cx.stop_propagation();
+                }));
+        }
+        shelf.into_any_element()
+    }
+
     /// The anonymous video list: the left column's home and the Recommendations pane
     /// while logged out.
     pub(crate) fn render_anon(&mut self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let use_cached_shorts = id == "home" && self.anon.items().is_empty() && !self.cached_home_shorts().is_empty();
         match &self.anon {
+            _ if use_cached_shorts => {}
             Load::Failed(e) => return self.status(e.clone()),
             Load::Ready(v) if v.is_empty() => return self.status("No videos.".to_string()),
             // A refresh keeps the previous mix on screen until the new one arrives.
@@ -841,8 +988,8 @@ impl GpuTube {
     }
 
     /// Crop the widescreen thumbnail around the vertical video. Keep the queue in reading order.
-    fn shorts_grid(&self, cx: &mut Context<Self>) -> AnyElement {
-        let videos: Arc<[Video]> = self.wanted(self.shorts_feed.items().to_vec()).into();
+    fn shorts_grid(&self, videos: Vec<Video>, cx: &mut Context<Self>) -> AnyElement {
+        let videos: Arc<[Video]> = videos.into();
         let columns = (self.compact_w / 160.).floor().clamp(2., 5.) as usize;
         let width = ((self.compact_w - 8.) / columns as f32).floor() - 8.;
         let height = (width * 1.55).round();
@@ -856,20 +1003,18 @@ impl GpuTube {
                     let menu_queue = queue.clone();
                     let thumb = this.video_thumb(&video, width, height, px(10.), cx);
                     let (title, _) = this.shown_title(&video, cx);
-                    line = line.child(div().id(("short", index)).w(px(width)).cursor_pointer()
+                    line = line.child(div().id((ElementId::from(("short", index)), video.id.clone())).w(px(width)).cursor_pointer()
                         .child(thumb)
                         .child(div().flex().items_center().pt_1()
                             .child(div().flex_1().min_w_0().text_sm().line_clamp(2).child(title))
-                            .child(div().id("short-menu").flex_none().p(px(12.))
+                            .child(div().id("short-menu").block_mouse_except_scroll().flex_none().p(px(12.))
                                 .child(svg().path(icons::path("more")).size(px(20.)).text_color(themed(TEXT)))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.open_video_menu(menu.clone(), Some(menu_queue.clone()), ev.position(), window, cx);
                                 }))))
                         .on_click_hinted(&this.hint_reg(), cx, move |this, _, _, cx| {
-                            this.play(video.clone(), Some(queue.clone()), cx);
-                            this.compact_page(true);
-                            cx.notify();
+                            this.open_short(video.clone(), &queue, cx);
                         }));
                 }
                 line
@@ -880,15 +1025,14 @@ impl GpuTube {
     pub(crate) fn render_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Home if !self.cfg.has_auth() => return self.render_anon("home", cx),
+            Tab::Home if self.home.items().is_empty() && !self.cached_home_shorts().is_empty() => {
+                return self.recommendation_list("home", &[], Some(0), cx);
+            }
             Tab::Home => return match self.placeholder(&self.home, "No recommendations.", Rows::Videos) {
                 Some(p) => p,
                 None => self.recommendation_list("home", &self.home.items().to_vec(), Some(0), cx),
             },
-            Tab::Shorts => return match self.placeholder(&self.shorts_feed, "No Shorts.", Rows::Videos) {
-                Some(p) => p,
-                None if self.compact => self.shorts_grid(cx),
-                None => self.video_list("shorts-feed", &self.shorts_feed.items().to_vec(), Some(0), cx),
-            },
+            Tab::Shorts => return self.status("No Shorts."),
             Tab::History => {
                 let body = self.render_history(cx);
                 return div()
@@ -1123,6 +1267,7 @@ impl GpuTube {
             let body = match self.placeholder(videos, empty, Rows::Videos) {
                 Some(p) => p,
                 None if shown.is_empty() && !self.list_filter.trim().is_empty() => self.status("No matches."),
+                None if self.compact && view == ChannelView::Shorts => self.shorts_grid(shown, cx),
                 None => self.video_list("group", &shown, Some(0), cx),
             };
             return div()

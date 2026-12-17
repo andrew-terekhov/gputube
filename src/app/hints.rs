@@ -18,7 +18,11 @@ pub(crate) trait OnClickHinted: StatefulInteractiveElement + ParentElement + Sty
     ) -> Self {
         let f = Rc::new(f);
         let click = f.clone();
-        let el = self.on_click(cx.listener(move |this, ev, window, cx| click(this, ev, window, cx)));
+        let el = self.on_click(cx.listener(move |this, ev, window, cx| {
+            if matches!(ev, gpui::ClickEvent::Keyboard(_)) || !window.mouse_click_cancelled() {
+                click(this, ev, window, cx);
+            }
+        }));
         let targets = h.targets.clone();
         let action: Rc<dyn Fn(&mut GpuTube, &mut Window, &mut Context<GpuTube>)> =
             Rc::new(move |this, window, cx| f(this, &gpui::ClickEvent::default(), window, cx));
